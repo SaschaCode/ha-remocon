@@ -137,6 +137,150 @@ def test_consumption_report_empty_leaves_none():
 
 
 # ---------------------------------------------------------------------------
+# EM20 lifetime (cumulative) reconstruction from the p=2/p=3/p=4 sequences
+# ---------------------------------------------------------------------------
+
+
+def _expected_lifetime(report, kind):
+    """sum(p4[:-1]) + sum(p3): p4's last month bucket IS the previous month,
+    which p3 carries at day resolution (plus the current month to date)."""
+    months = report[(kind, 4)]
+    month_days = report[(kind, 3)]
+    return round(sum(months[:-1]) + sum(month_days), 4)
+
+
+def test_consumption_report_derives_lifetime_totals():
+    report = consumption_from_fixture()
+    data = RemoconData()
+    RemoconClient._apply_consumption(data, report)
+
+    exp_ch = _expected_lifetime(report, CONSUMPTION_KIND_CH)
+    exp_dhw = _expected_lifetime(report, CONSUMPTION_KIND_DHW)
+    assert data.energy_consumed_ch_lifetime_kwh == exp_ch
+    assert data.energy_consumed_dhw_lifetime_kwh == exp_dhw
+    assert data.energy_consumed_total_lifetime_kwh == round(exp_ch + exp_dhw, 4)
+    # live fixture (2026-11-05): 22 completed months + Oct/Nov day buckets
+    assert data.energy_consumed_ch_lifetime_kwh == pytest.approx(3385.043, abs=1e-3)
+    assert data.energy_consumed_dhw_lifetime_kwh == pytest.approx(2719.912, abs=1e-3)
+    assert data.energy_consumed_total_lifetime_kwh == pytest.approx(6104.955, abs=1e-3)
+    # the lifetime derivation must not touch the existing 48 h window fields
+    ch48 = report[(CONSUMPTION_KIND_CH, CONSUMPTION_PERIOD_BUCKETS)]
+    dhw48 = report[(CONSUMPTION_KIND_DHW, CONSUMPTION_PERIOD_BUCKETS)]
+    assert data.energy_consumed_ch_kwh == round(sum(ch48), 4)
+    assert data.energy_consumed_dhw_kwh == round(sum(dhw48), 4)
+    assert data.energy_consumed_total_kwh == round(sum(ch48) + sum(dhw48), 4)
+
+
+def test_lifetime_requires_day_or_month_sequences():
+    data = RemoconData()
+    # empty report -> no lifetime values
+    RemoconClient._apply_consumption(data, {})
+    assert data.energy_consumed_ch_lifetime_kwh is None
+    assert data.energy_consumed_dhw_lifetime_kwh is None
+    assert data.energy_consumed_total_lifetime_kwh is None
+    # only the 48 h buckets (p=1) exist -> no lifetime entity
+    only48 = {
+        (CONSUMPTION_KIND_CH, CONSUMPTION_PERIOD_BUCKETS): [1.0, 2.0],
+        (CONSUMPTION_KIND_DHW, CONSUMPTION_PERIOD_BUCKETS): [0.5],
+    }
+    RemoconClient._apply_consumption(data, only48)
+    assert data.energy_consumed_ch_kwh == 3.0  # 48 h window still works
+    assert data.energy_consumed_ch_lifetime_kwh is None
+    assert data.energy_consumed_total_lifetime_kwh is None
+
+
+def test_lifetime_fallbacks_to_lower_resolution_sequences():
+    # only completed months (p=4), no day sequences
+    report = {(CONSUMPTION_KIND_CH, 4): [100.0, 50.0]}
+    data = RemoconData()
+    RemoconClient._apply_consumption(data, report)
+    assert data.energy_consumed_ch_lifetime_kwh == 150.0
+    # p=3 without p=4 (gateway younger than one completed month)
+    report = {(CONSUMPTION_KIND_CH, 3): [10.0, 11.0, 12.0]}
+    data = RemoconData()
+    RemoconClient._apply_consumption(data, report)
+    assert data.energy_consumed_ch_lifetime_kwh == 33.0
+    # only the 7-day sequence (p=2)
+    report = {(CONSUMPTION_KIND_CH, 2): [5.0] * 7}
+    data = RemoconData()
+    RemoconClient._apply_consumption(data, report)
+    assert data.energy_consumed_ch_lifetime_kwh == 35.0
+
+
+def test_lifetime_is_clamped_on_gateway_reset():
+    """A decreasing reconstructed counter (gateway reset) must not decrease:
+    keep the last known value so TOTAL_INCREASING semantics hold."""
+    report = consumption_from_fixture()
+    data = RemoconData()
+    RemoconClient._apply_consumption(data, report)
+    prev = (
+        data.energy_consumed_ch_lifetime_kwh,
+        data.energy_consumed_dhw_lifetime_kwh,
+        data.energy_consumed_total_lifetime_kwh,
+    )
+    # simulated gateway reset: all sequences restart from small values
+    reset_report = {
+        (CONSUMPTION_KIND_CH, 4): [1.0],
+        (CONSUMPTION_KIND_CH, 3): [0.5, 0.5],
+        (CONSUMPTION_KIND_DHW, 4): [1.0],
+        (CONSUMPTION_KIND_DHW, 3): [0.5, 0.5],
+        (CONSUMPTION_KIND_CH, 1): [0.1] * 24,
+        (CONSUMPTION_KIND_DHW, 1): [0.1] * 24,
+    }
+    data2 = RemoconData()
+    RemoconClient._apply_consumption(data2, reset_report, prev)
+    assert data2.energy_consumed_ch_lifetime_kwh == prev[0]
+    assert data2.energy_consumed_dhw_lifetime_kwh == prev[1]
+    assert data2.energy_consumed_total_lifetime_kwh == prev[2]
+    # a growing counter passes through unchanged (must exceed prev to do so)
+    grown = {
+        (CONSUMPTION_KIND_CH, 3): [0.0] * 31 + [100.0, 100.0],
+        (CONSUMPTION_KIND_CH, 4): [200.0] * 22,
+    }
+    data3 = RemoconData()
+    RemoconClient._apply_consumption(data3, grown, prev)
+    assert data3.energy_consumed_ch_lifetime_kwh == round(21 * 200.0 + 200.0, 4)
+
+
+def test_lifetime_sensor_descriptions_are_total_increasing_energy():
+    _stub_sensor_platform_modules()
+    from custom_components.elco_remocon.sensor import SENSORS
+
+    by_key = {d.key: d for d in SENSORS}
+    for key in (
+        "energy_consumed_ch_lifetime",
+        "energy_consumed_dhw_lifetime",
+        "energy_consumed_total_lifetime",
+    ):
+        desc = by_key[key]
+        assert desc.device_class == "energy"
+        assert desc.state_class == "total_increasing"
+        assert desc.native_unit_of_measurement == "kWh"
+        assert desc.translation_key == key
+    # existing 48 h sensors keep state_class None (windowed totals)
+    for key in ("energy_consumed_ch", "energy_consumed_dhw", "energy_consumed_total"):
+        assert by_key[key].state_class is None
+
+    full = RemoconData()
+    RemoconClient._apply_consumption(full, consumption_from_fixture())
+    for key in (
+        "energy_consumed_ch_lifetime",
+        "energy_consumed_dhw_lifetime",
+        "energy_consumed_total_lifetime",
+    ):
+        assert by_key[key].exists_fn(full), key
+        assert by_key[key].value_fn(full) is not None
+    empty = RemoconData()
+    for key in (
+        "energy_consumed_ch_lifetime",
+        "energy_consumed_dhw_lifetime",
+        "energy_consumed_total_lifetime",
+    ):
+        assert not by_key[key].exists_fn(empty), key
+        assert by_key[key].value_fn(empty) is None
+
+
+# ---------------------------------------------------------------------------
 # Missing items -> None fields (drives exists_fn -> no entity)
 # ---------------------------------------------------------------------------
 
@@ -531,6 +675,58 @@ def test_energy_values_carry_over_between_metering_polls():
         assert d1.energy_consumed_total_kwh is not None
         d2 = client.get_data()  # within METERING_POLL_INTERVAL -> carried over
         assert d2.energy_consumed_total_kwh == d1.energy_consumed_total_kwh
+
+
+def test_get_data_flat_includes_lifetime_energy_and_carries_it_over():
+    """The lifetime counters are derived in get_data and carried over between
+    the 15-min metering fetches, exactly like the 48 h window values."""
+    client = make_client()
+    client._flat_api = True
+    items = flat_items_from_fixture()
+    report = consumption_from_fixture()
+
+    def fake_request(method, path, **kwargs):
+        if "consSequencesApi8" in path:
+            return load_fixture()["consumption"]
+        if "menuItems=" in path:
+            return []
+        if "dataItems" in path:
+            return {"items": []}
+        return _flat_response(items)
+
+    with patch.object(client, "_request", side_effect=fake_request):
+        d1 = client.get_data()
+        exp_ch = _expected_lifetime(report, CONSUMPTION_KIND_CH)
+        exp_dhw = _expected_lifetime(report, CONSUMPTION_KIND_DHW)
+        assert d1.energy_consumed_ch_lifetime_kwh == exp_ch
+        assert d1.energy_consumed_dhw_lifetime_kwh == exp_dhw
+        assert d1.energy_consumed_total_lifetime_kwh == round(exp_ch + exp_dhw, 4)
+        d2 = client.get_data()  # within METERING_POLL_INTERVAL -> carried over
+        assert d2.energy_consumed_total_lifetime_kwh == d1.energy_consumed_total_lifetime_kwh
+
+    # a later poll with a reset (lower) report keeps the last known value
+    reset = {
+        (CONSUMPTION_KIND_CH, 4): [1.0],
+        (CONSUMPTION_KIND_CH, 3): [0.5],
+        (CONSUMPTION_KIND_DHW, 4): [1.0],
+        (CONSUMPTION_KIND_DHW, 3): [0.5],
+    }
+
+    def fake_request_reset(method, path, **kwargs):
+        if "consSequencesApi8" in path:
+            return [
+                {"k": k, "p": p, "v": v} for (k, p), v in reset.items()
+            ]
+        if "menuItems=" in path:
+            return []
+        if "dataItems" in path:
+            return {"items": []}
+        return _flat_response(items)
+
+    client._last_metering_fetch -= METERING_POLL_INTERVAL + 1
+    with patch.object(client, "_request", side_effect=fake_request_reset):
+        d3 = client.get_data()
+    assert d3.energy_consumed_total_lifetime_kwh == d1.energy_consumed_total_lifetime_kwh
 
 
 def test_hp_mode_sensor_is_text_not_numeric():

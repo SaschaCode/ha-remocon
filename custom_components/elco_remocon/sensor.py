@@ -259,12 +259,11 @@ SENSORS: tuple[ElcoSensorDescription, ...] = (
         value_fn=lambda d: d.heating_curve_offset,
         exists_fn=lambda d: d.heating_curve_offset is not None,
     ),
-    # EM20 metering. The cloud reports per-bucket kWh (last 48 h of 2 h
-    # buckets); the value here is the sum over that window. For a monotonic
-    # lifetime counter use the recorder statistics / Energy dashboard, which
-    # HA derives from TOTAL_INCREASING state changes is NOT possible here —
-    # instead these are windowed totals, so state_class stays None and the
-    # energy dashboard is fed via the consumption report statistics instead.
+    # EM20 metering, 48 h rolling window. The cloud reports per-bucket kWh
+    # (last 48 h of 2 h buckets); the value here is the sum over that window.
+    # These are windowed totals, so state_class stays None (the Energy
+    # dashboard rejects them); the monotonic lifetime counters usable as an
+    # Energy-dashboard source are the *_lifetime entities below.
     ElcoSensorDescription(
         key="energy_consumed_ch",
         translation_key="energy_consumed_ch",
@@ -293,6 +292,43 @@ SENSORS: tuple[ElcoSensorDescription, ...] = (
         suggested_display_precision=2,
         value_fn=lambda d: d.energy_consumed_total_kwh,
         exists_fn=lambda d: d.energy_consumed_total_kwh is not None,
+    ),
+    # EM20 lifetime counters, reconstructed from the day/month sequences of
+    # the same consumption report (sum of completed months + current month).
+    # Monotonic (clamped against gateway resets) and therefore usable as an
+    # "individual device" source in the HA Energy Dashboard
+    # (device_class=energy + state_class=TOTAL_INCREASING, kWh).
+    ElcoSensorDescription(
+        key="energy_consumed_ch_lifetime",
+        translation_key="energy_consumed_ch_lifetime",
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        suggested_display_precision=2,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda d: d.energy_consumed_ch_lifetime_kwh,
+        exists_fn=lambda d: d.energy_consumed_ch_lifetime_kwh is not None,
+    ),
+    ElcoSensorDescription(
+        key="energy_consumed_dhw_lifetime",
+        translation_key="energy_consumed_dhw_lifetime",
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        suggested_display_precision=2,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda d: d.energy_consumed_dhw_lifetime_kwh,
+        exists_fn=lambda d: d.energy_consumed_dhw_lifetime_kwh is not None,
+    ),
+    ElcoSensorDescription(
+        key="energy_consumed_total_lifetime",
+        translation_key="energy_consumed_total_lifetime",
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        suggested_display_precision=2,
+        value_fn=lambda d: d.energy_consumed_total_lifetime_kwh,
+        exists_fn=lambda d: d.energy_consumed_total_lifetime_kwh is not None,
     ),
 )
 

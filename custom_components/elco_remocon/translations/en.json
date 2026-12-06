@@ -31,6 +31,15 @@
   },
   "entity": {
     "sensor": {
+      "energy_consumed_ch_lifetime": {
+        "name": "Energy consumed CH (lifetime)"
+      },
+      "energy_consumed_dhw_lifetime": {
+        "name": "Energy consumed DHW (lifetime)"
+      },
+      "energy_consumed_total_lifetime": {
+        "name": "Energy consumed total (lifetime)"
+      },
       "outside_temperature": {
         "name": "Outside Temperature"
       },
