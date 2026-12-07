@@ -31,6 +31,15 @@
   },
   "entity": {
     "sensor": {
+      "energy_consumed_ch_lifetime": {
+        "name": "Stromverbrauch Heizen (gesamt)"
+      },
+      "energy_consumed_dhw_lifetime": {
+        "name": "Stromverbrauch Warmwasser (gesamt)"
+      },
+      "energy_consumed_total_lifetime": {
+        "name": "Stromverbrauch gesamt (gesamt)"
+      },
       "outside_temperature": {
         "name": "Außentemperatur"
       },

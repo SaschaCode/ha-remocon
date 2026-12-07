@@ -79,7 +79,9 @@ def platforms():
                 TEMPERATURE="temperature", PRESSURE="pressure", POWER="power",
                 ENERGY="energy", FREQUENCY="frequency", ENUM="enum",
             ),
-            SensorStateClass=types.SimpleNamespace(MEASUREMENT="measurement"),
+            SensorStateClass=types.SimpleNamespace(
+                MEASUREMENT="measurement", TOTAL_INCREASING="total_increasing",
+            ),
             SensorEntity=type("SensorEntity", (Entity,), {}),
             SensorEntityDescription=EntityDescription,
         )

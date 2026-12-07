@@ -99,11 +99,15 @@ FLAT_MENU_ITEM_IDS = (119, 130, 146, 302, 303, 304, 305, 339, 340, 341, 348, 391
 # EM20 consumption report: GET /api/v2/remote/reports/{gw}/consSequencesApi8
 # Returns [{"k": type, "p": period, "v": [kWh buckets]}]. k=1 CH electricity,
 # k=2 DHW electricity, k=3 cooling. p=1 -> 24 x 2h buckets (last 48 h),
-# p=2 -> last 7 days, p=3 -> previous-month days, p=4 -> completed months.
+# p=2 -> last 7 days, p=3 -> previous-month days + current-month days to date,
+# p=4 -> completed months (last entry = previous month).
 CONSUMPTION_REPORT_PATH = "/api/v2/remote/reports/{gw}/consSequencesApi8?usages=Ch%2CDhw%2CCooling"
 CONSUMPTION_KIND_CH = 1
 CONSUMPTION_KIND_DHW = 2
 CONSUMPTION_PERIOD_BUCKETS = 1
+CONSUMPTION_PERIOD_DAYS = 2
+CONSUMPTION_PERIOD_MONTH_DAYS = 3
+CONSUMPTION_PERIOD_MONTHS = 4
 
 # Seconds between EM20 consumption-report polls (the cloud updates the 2-hour
 # buckets at even hours; polling faster is pointless).
@@ -290,6 +294,11 @@ class RemoconData:
     energy_consumed_ch_kwh: Optional[float] = None
     energy_consumed_dhw_kwh: Optional[float] = None
     energy_consumed_total_kwh: Optional[float] = None
+    # EM20 lifetime counters reconstructed from the day/month sequences
+    # (monotonic, clamped against gateway resets; None when unavailable).
+    energy_consumed_ch_lifetime_kwh: Optional[float] = None
+    energy_consumed_dhw_lifetime_kwh: Optional[float] = None
+    energy_consumed_total_lifetime_kwh: Optional[float] = None
     # Meta
     has_room_sensor: bool = False
     # Weekly time programs keyed by progId (flat-R2 gateways only)
@@ -314,6 +323,12 @@ class RemoconClient:
         # between the rate-limited metering polls so the sensors don't flap to
         # "unknown" every poll.
         self._last_energy: tuple[Optional[float], Optional[float], Optional[float]] = (
+            None, None, None,
+        )
+        # Last successfully derived EM20 lifetime kWh (ch, dhw, total); carried
+        # over between the rate-limited metering polls and used to clamp the
+        # reconstructed counter against gateway resets (TOTAL_INCREASING).
+        self._last_lifetime_energy: tuple[Optional[float], Optional[float], Optional[float]] = (
             None, None, None,
         )
 
@@ -725,11 +740,16 @@ class RemoconClient:
                 self._last_metering_fetch = now
                 try:
                     report = self.get_consumption_report()
-                    self._apply_consumption(data, report)
+                    self._apply_consumption(data, report, self._last_lifetime_energy)
                     self._last_energy = (
                         data.energy_consumed_ch_kwh,
                         data.energy_consumed_dhw_kwh,
                         data.energy_consumed_total_kwh,
+                    )
+                    self._last_lifetime_energy = (
+                        data.energy_consumed_ch_lifetime_kwh,
+                        data.energy_consumed_dhw_lifetime_kwh,
+                        data.energy_consumed_total_lifetime_kwh,
                     )
                 except Exception as err:  # noqa: BLE001 - metering is optional
                     _LOGGER.debug("Consumption report unavailable: %s", err)
@@ -739,12 +759,22 @@ class RemoconClient:
                         data.energy_consumed_dhw_kwh,
                         data.energy_consumed_total_kwh,
                     ) = self._last_energy
+                    (
+                        data.energy_consumed_ch_lifetime_kwh,
+                        data.energy_consumed_dhw_lifetime_kwh,
+                        data.energy_consumed_total_lifetime_kwh,
+                    ) = self._last_lifetime_energy
             else:
                 (
                     data.energy_consumed_ch_kwh,
                     data.energy_consumed_dhw_kwh,
                     data.energy_consumed_total_kwh,
                 ) = self._last_energy
+                (
+                    data.energy_consumed_ch_lifetime_kwh,
+                    data.energy_consumed_dhw_lifetime_kwh,
+                    data.energy_consumed_total_lifetime_kwh,
+                ) = self._last_lifetime_energy
             return data
         plant = raw.get("plantData") or {}
         zone = raw.get("zoneData") or {}
@@ -852,16 +882,68 @@ class RemoconClient:
             data.hp_outside_temp = hp_outside
 
     @staticmethod
-    def _apply_consumption(
-        data: RemoconData, report: dict[tuple[int, int], list[float]]
-    ) -> None:
-        """Store cumulative EM20 kWh totals from the consumption report.
+    def _lifetime_kwh(
+        report: dict[tuple[int, int], list[float]], kind: int
+    ) -> Optional[float]:
+        """Reconstruct a cumulative (lifetime) EM20 kWh counter for one kind.
 
-        The report carries per-bucket kWh, not a running total, so the
-        'total' exposed here is the sum over the last 48 h of 2-hour buckets.
-        That is a windowed total; for a true monotonic lifetime counter the
-        integration imports the buckets into HA long-term statistics and the
-        Energy dashboard uses those.
+        The report has no lifetime total, only windowed sequences
+        (live-verified on Aerotop MONO 2026-11-05):
+          p=4: completed months, the LAST entry being the previous month;
+          p=3: previous-month days followed by current-month days to date;
+          p=2: last 7 days (a tail of p=3); p=1: last 48 h (a tail of p=2).
+        So the lifetime total is sum(p4[:-1]) + sum(p3) — the last p4 month
+        bucket is replaced by p3's day-level data to avoid double counting.
+        Falls back to lower-resolution sequences on young gateways; None when
+        no day/month sequence exists at all.
+        """
+        months = report.get((kind, CONSUMPTION_PERIOD_MONTHS)) or []
+        month_days = report.get((kind, CONSUMPTION_PERIOD_MONTH_DAYS)) or []
+        days = report.get((kind, CONSUMPTION_PERIOD_DAYS)) or []
+        if month_days:
+            total = sum(months[:-1]) + sum(month_days)
+        elif months:
+            total = sum(months)
+        elif days:
+            total = sum(days)
+        else:
+            return None
+        return round(total, 4)
+
+    @staticmethod
+    def _clamp_lifetime(
+        value: Optional[float], previous: Optional[float], label: str
+    ) -> Optional[float]:
+        """Keep TOTAL_INCREASING semantics: a reconstructed counter must never
+        decrease. On a gateway reset (value below the last known one) log a
+        warning and keep the last known value."""
+        if value is None:
+            return None
+        if previous is not None and value < previous:
+            _LOGGER.warning(
+                "EM20 lifetime %s dropped from %.4f to %.4f kWh (gateway reset?); "
+                "keeping the last known value to preserve TOTAL_INCREASING",
+                label, previous, value,
+            )
+            return previous
+        return value
+
+    @classmethod
+    def _apply_consumption(
+        cls,
+        data: RemoconData,
+        report: dict[tuple[int, int], list[float]],
+        prev_lifetime: tuple[Optional[float], Optional[float], Optional[float]] = (
+            None, None, None,
+        ),
+    ) -> None:
+        """Store EM20 kWh values from the consumption report.
+
+        The 48 h fields are the sum over the last 48 h of 2-hour buckets
+        (windowed totals, unchanged). The *_lifetime_kwh fields reconstruct a
+        monotonic cumulative counter from the day/month sequences (see
+        _lifetime_kwh), clamped against the previously known value so a
+        gateway reset cannot decrease them.
         """
         ch = report.get((CONSUMPTION_KIND_CH, CONSUMPTION_PERIOD_BUCKETS)) or []
         dhw = report.get((CONSUMPTION_KIND_DHW, CONSUMPTION_PERIOD_BUCKETS)) or []
@@ -871,6 +953,24 @@ class RemoconClient:
             data.energy_consumed_dhw_kwh = round(sum(dhw), 4)
         if ch or dhw:
             data.energy_consumed_total_kwh = round(sum(ch) + sum(dhw), 4)
+        ch_lt = cls._clamp_lifetime(
+            cls._lifetime_kwh(report, CONSUMPTION_KIND_CH), prev_lifetime[0], "CH total"
+        )
+        dhw_lt = cls._clamp_lifetime(
+            cls._lifetime_kwh(report, CONSUMPTION_KIND_DHW), prev_lifetime[1], "DHW total"
+        )
+        if ch_lt is not None:
+            data.energy_consumed_ch_lifetime_kwh = ch_lt
+        if dhw_lt is not None:
+            data.energy_consumed_dhw_lifetime_kwh = dhw_lt
+        if ch_lt is not None or dhw_lt is not None:
+            total_lt = cls._clamp_lifetime(
+                round((ch_lt or 0.0) + (dhw_lt or 0.0), 4),
+                prev_lifetime[2],
+                "total",
+            )
+            if total_lt is not None:
+                data.energy_consumed_total_lifetime_kwh = total_lt
 
     @staticmethod
     def _flat_data(items: dict[str, Any]) -> RemoconData:

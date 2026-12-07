@@ -18,7 +18,8 @@ Control and monitor your Elco heat pump (e.g. Aerotop SPK) through the Remocon-N
 - **Sensors** — Outside temperature, flow temperature, target temperature, system pressure
 - **Heat-pump diagnostics (flat R2 / GALEVO gateways)** — Power (W), compressor frequency (Hz),
   measured flow vs. flow setpoint vs. return temperature, room temperature, heat-pump water
-  temperature, heating-curve offset, EM20 energy consumption (CH/DHW/total over the last 48 h)
+  temperature, heating-curve offset, EM20 energy consumption (CH/DHW/total over the last 48 h,
+  plus cumulative lifetime counters usable in the Energy Dashboard)
 - **Diagnostic binary sensors** — Backup heater (Heizstab), defrost, DHW request, DHW heating rod
 - **Options flow** — Poll interval configurable 30–600 s (default 120 s; 60 s recommended so
   10-minute run phases are well resolved)
@@ -128,6 +129,7 @@ entity unique IDs are kept stable.
 | `compressor_freq` | Sensor Hz | `HpCompressorFreq` | Compressor frequency (not exposed by Aerotop MONO) |
 | `heating_curve_offset` | Sensor K | `HeatingFlowOffset` | Heating-curve parallel offset (diagnostic) |
 | `energy_consumed_ch` / `_dhw` / `_total` | Sensor kWh | EM20 `consSequencesApi8` (k=1/2, p=1) | Sum over the last 48 h of 2 h buckets, polled every 15 min |
+| `energy_consumed_ch_lifetime` / `_dhw_lifetime` / `_total_lifetime` | Sensor kWh, `TOTAL_INCREASING` | EM20 `consSequencesApi8` (k=1/2, p=3+p=4) | Cumulative counter reconstructed as sum(completed months except the last) + sum(previous-month days + current-month days); clamped on gateway reset. Usable as an "individual device" in the HA Energy Dashboard |
 | `backup_heater` | Binary | menuItem 340 mode 4/5 (booster) | CH backup heater active (menuItem 337 is EMPTY on Aerotop MONO) |
 | `defrost` | Binary | menuItem 340 mode 9/17, or `DefrostActive` | Defrost active |
 | `dhw_request` | Binary | `DhwHeatRequest` | DHW heat request |
