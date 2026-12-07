@@ -17,7 +17,7 @@ from .api import (
     RemoconDataError,
 )
 from .const import CONF_GATEWAY_ID, CONF_ZONE, DOMAIN
-from .coordinator import ElcoRemoconCoordinator
+from .coordinator import ElcoRemoconCoordinator, make_lifetime_store
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -84,6 +84,11 @@ def _resolve_coordinator(hass: HomeAssistant, gateway_id: str | None) -> ElcoRem
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Elco Remocon-Net from a config entry."""
     coordinator = ElcoRemoconCoordinator(hass, entry)
+    # Disk state must load before the first refresh so the lifetime clamp is
+    # seeded from the persisted max (restart protection).
+    load_persisted = getattr(coordinator, "async_load_persisted_lifetime", None)
+    if load_persisted is not None:
+        await load_persisted()
     await coordinator.async_config_entry_first_refresh()
 
     hass.data.setdefault(DOMAIN, {})
@@ -155,3 +160,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if not hass.data[DOMAIN]:
             hass.services.async_remove(DOMAIN, "set_time_program")
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove the persisted lifetime state when the config entry is removed."""
+    await make_lifetime_store(hass, entry.entry_id).async_remove()

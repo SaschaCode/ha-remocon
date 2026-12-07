@@ -113,6 +113,13 @@ CONSUMPTION_PERIOD_MONTHS = 4
 # buckets at even hours; polling faster is pointless).
 METERING_POLL_INTERVAL = 900
 
+
+def _persisted_max(entry: Any) -> Optional[float]:
+    """Max value of one persisted lifetime store entry ({"max": ...}); None if absent."""
+    if isinstance(entry, dict) and entry.get("max") is not None:
+        return float(entry["max"])
+    return None
+
 DHW_WRITE_REQUIRED_ITEM_IDS = (
     "DhwTimeProgComfortTemp",
     "DhwTimeProgEconomyTemp",
@@ -308,7 +315,14 @@ class RemoconData:
 class RemoconClient:
     """Synchronous API client for Elco Remocon-Net."""
 
-    def __init__(self, email: str, password: str, gateway_id: str, zone: str = "1") -> None:
+    def __init__(
+        self,
+        email: str,
+        password: str,
+        gateway_id: str,
+        zone: str = "1",
+        persisted_lifetime: dict[str, Any] | None = None,
+    ) -> None:
         self._email = email
         self._password = password
         self._gateway_id = gateway_id
@@ -331,6 +345,42 @@ class RemoconClient:
         self._last_lifetime_energy: tuple[Optional[float], Optional[float], Optional[float]] = (
             None, None, None,
         )
+        # Per-kind month-list rollover bookkeeping {"ch"/"dhw": {"p4": [...],
+        # "base": kWh offset}}; seeded from the persisted store on HA restart.
+        self._lifetime_rollover: dict[str, dict[str, Any]] = {}
+        if persisted_lifetime is not None:
+            self.set_persisted_lifetime(persisted_lifetime)
+
+    def set_persisted_lifetime(self, persisted: dict[str, Any]) -> None:
+        """Seed the lifetime clamp and rollover state from the persisted store.
+
+        `persisted` is the v1 store shape {"ch"/"dhw": {"max", "p4", "base"},
+        "total": {"max", "base"}}; missing keys seed as None/empty.
+        """
+        self._last_lifetime_energy = (
+            _persisted_max(persisted.get("ch")),
+            _persisted_max(persisted.get("dhw")),
+            _persisted_max(persisted.get("total")),
+        )
+        self._lifetime_rollover = {}
+        for key in ("ch", "dhw"):
+            entry = persisted.get(key)
+            if not isinstance(entry, dict):
+                continue
+            self._lifetime_rollover[key] = {
+                "p4": [float(v) for v in entry.get("p4") or []],
+                "base": float(entry.get("base") or 0.0),
+            }
+
+    @property
+    def last_lifetime_energy(self) -> tuple[Optional[float], Optional[float], Optional[float]]:
+        """Last published lifetime kWh (ch, dhw, total); the disk-backed clamp seed."""
+        return self._last_lifetime_energy
+
+    @property
+    def lifetime_rollover(self) -> dict[str, dict[str, Any]]:
+        """Per-kind rollover state (last p4 month list + base offset)."""
+        return self._lifetime_rollover
 
     @property
     def is_flat_api(self) -> bool:
@@ -740,7 +790,9 @@ class RemoconClient:
                 self._last_metering_fetch = now
                 try:
                     report = self.get_consumption_report()
-                    self._apply_consumption(data, report, self._last_lifetime_energy)
+                    self._apply_consumption(
+                        data, report, self._last_lifetime_energy, self._lifetime_rollover
+                    )
                     self._last_energy = (
                         data.energy_consumed_ch_kwh,
                         data.energy_consumed_dhw_kwh,
@@ -911,6 +963,54 @@ class RemoconClient:
         return round(total, 4)
 
     @staticmethod
+    def _dropped_months(old: list[float], new: list[float]) -> int:
+        """Rollover check for the p=4 completed-months list.
+
+        Returns m >= 1 when `new` is exactly `old` minus its first m entries
+        (new months may be appended at the end; overlapping values must match
+        exactly, no float tolerance). Returns 0 when the lists do not
+        prefix-match (factory reset, revised history, glitch).
+        """
+        for m in range(1, len(old)):
+            if new[: len(old) - m] == old[m:]:
+                return m
+        return 0
+
+    @classmethod
+    def _resolve_lifetime(
+        cls,
+        value: Optional[float],
+        previous: Optional[float],
+        new_p4: list[float],
+        state: dict[str, Any],
+        label: str,
+    ) -> Optional[float]:
+        """Resolve one lifetime counter against the persisted max + rollover state.
+
+        Case 1: value >= max -> publish value. Case 2: confirmed month-list
+        rollover (stored p4 minus its first m entries) -> add the dropped
+        months to the base offset and publish base + value. Case 3: anything
+        else -> freeze at max with a warning (never publish a decrease).
+        With nothing stored this is identical to the plain clamp.
+        """
+        if value is None:
+            return None
+        if previous is None or value >= previous:
+            return value
+        stored_p4 = state.get("p4") or []
+        dropped = cls._dropped_months(stored_p4, new_p4) if stored_p4 and new_p4 else 0
+        if dropped:
+            base = round(state.get("base", 0.0) + sum(stored_p4[:dropped]), 4)
+            state["base"] = base
+            _LOGGER.info(
+                "EM20 lifetime %s: month-list rollover, %d month(s) dropped "
+                "(%.4f kWh) added to the base offset",
+                label, dropped, sum(stored_p4[:dropped]),
+            )
+            return round(base + value, 4)
+        return cls._clamp_lifetime(value, previous, label)
+
+    @staticmethod
     def _clamp_lifetime(
         value: Optional[float], previous: Optional[float], label: str
     ) -> Optional[float]:
@@ -936,6 +1036,7 @@ class RemoconClient:
         prev_lifetime: tuple[Optional[float], Optional[float], Optional[float]] = (
             None, None, None,
         ),
+        rollover: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         """Store EM20 kWh values from the consumption report.
 
@@ -943,7 +1044,10 @@ class RemoconClient:
         (windowed totals, unchanged). The *_lifetime_kwh fields reconstruct a
         monotonic cumulative counter from the day/month sequences (see
         _lifetime_kwh), clamped against the previously known value so a
-        gateway reset cannot decrease them.
+        gateway reset cannot decrease them. When `rollover` is given it is a
+        mutable per-kind state ({"ch"/"dhw": {"p4": [...], "base": ...}})
+        tracking the last p4 month list and the rollover base offset; the
+        last p4 copy and base are updated in place for the persistent store.
         """
         ch = report.get((CONSUMPTION_KIND_CH, CONSUMPTION_PERIOD_BUCKETS)) or []
         dhw = report.get((CONSUMPTION_KIND_DHW, CONSUMPTION_PERIOD_BUCKETS)) or []
@@ -953,12 +1057,26 @@ class RemoconClient:
             data.energy_consumed_dhw_kwh = round(sum(dhw), 4)
         if ch or dhw:
             data.energy_consumed_total_kwh = round(sum(ch) + sum(dhw), 4)
-        ch_lt = cls._clamp_lifetime(
-            cls._lifetime_kwh(report, CONSUMPTION_KIND_CH), prev_lifetime[0], "CH total"
+        ch_p4 = report.get((CONSUMPTION_KIND_CH, CONSUMPTION_PERIOD_MONTHS)) or []
+        dhw_p4 = report.get((CONSUMPTION_KIND_DHW, CONSUMPTION_PERIOD_MONTHS)) or []
+        ch_state: dict[str, Any] = {}
+        dhw_state: dict[str, Any] = {}
+        if rollover is not None:
+            ch_state = rollover.setdefault("ch", {"p4": [], "base": 0.0})
+            dhw_state = rollover.setdefault("dhw", {"p4": [], "base": 0.0})
+        ch_lt = cls._resolve_lifetime(
+            cls._lifetime_kwh(report, CONSUMPTION_KIND_CH),
+            prev_lifetime[0], ch_p4, ch_state, "CH total",
         )
-        dhw_lt = cls._clamp_lifetime(
-            cls._lifetime_kwh(report, CONSUMPTION_KIND_DHW), prev_lifetime[1], "DHW total"
+        dhw_lt = cls._resolve_lifetime(
+            cls._lifetime_kwh(report, CONSUMPTION_KIND_DHW),
+            prev_lifetime[1], dhw_p4, dhw_state, "DHW total",
         )
+        if rollover is not None:
+            if ch_p4:
+                ch_state["p4"] = list(ch_p4)
+            if dhw_p4:
+                dhw_state["p4"] = list(dhw_p4)
         if ch_lt is not None:
             data.energy_consumed_ch_lifetime_kwh = ch_lt
         if dhw_lt is not None:

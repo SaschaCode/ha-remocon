@@ -6,6 +6,7 @@ these tests never contact Remocon-Net.
 """
 import asyncio
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -760,3 +761,245 @@ def test_numeric_sensors_keep_precision():
     desc = {x.key: x for x in SENSORS}["power"]
     assert desc.device_class is not None  # numeric sensor keeps precision
     assert desc.value_fn(RemoconData(power_w=1850.0)) == 1850.0
+
+
+# ---------------------------------------------------------------------------
+# Lifetime persistence: restart & gateway month-list (p=4) rollover protection
+# ---------------------------------------------------------------------------
+
+
+def _rollover_report(p4_ch, p3_ch, p4_dhw=None, p3_dhw=None):
+    report = {
+        (CONSUMPTION_KIND_CH, 4): [float(v) for v in p4_ch],
+        (CONSUMPTION_KIND_CH, 3): [float(v) for v in p3_ch],
+    }
+    if p4_dhw is not None:
+        report[(CONSUMPTION_KIND_DHW, 4)] = [float(v) for v in p4_dhw]
+    if p3_dhw is not None:
+        report[(CONSUMPTION_KIND_DHW, 3)] = [float(v) for v in p3_dhw]
+    return report
+
+
+def test_lifetime_single_month_rollover_continues_from_max():
+    """One month drops off p=4 and a new one is appended: the dropped month's
+    kWh move into the base offset and the counter keeps increasing."""
+    rollover = {"ch": {"p4": [500.0, 200.0, 300.0], "base": 0.0}}
+    report_a = _rollover_report([500.0, 200.0, 300.0], [10.0] * 30)
+    data = RemoconData()
+    RemoconClient._apply_consumption(data, report_a, (None, None, None), rollover)
+    max_ch = data.energy_consumed_ch_lifetime_kwh  # 700 + 300 = 1000.0
+    assert max_ch == 1000.0
+
+    # oldest month (500 kWh) drops off, new month (400 kWh) appended
+    report_b = _rollover_report([200.0, 300.0, 400.0], [12.0] * 31)
+    data2 = RemoconData()
+    RemoconClient._apply_consumption(data2, report_b, (max_ch, None, None), rollover)
+    raw = round(sum([200.0, 300.0]) + sum([12.0] * 31), 4)  # 872.0 < 1000.0
+    assert raw < max_ch
+    # published = base offset (dropped month) + new reconstruction
+    assert data2.energy_consumed_ch_lifetime_kwh == round(500.0 + raw, 4) == 1372.0
+    # base and p4 copy are updated for the persistent store
+    assert rollover["ch"]["base"] == 500.0
+    assert rollover["ch"]["p4"] == [200.0, 300.0, 400.0]
+
+
+def test_lifetime_rollover_after_restart_with_seeded_client():
+    """A client seeded from the persisted store (HA restart) still detects the
+    rollover and does not publish a decrease."""
+    persisted = {
+        "ch": {"max": 1000.0, "p4": [500.0, 200.0, 300.0], "base": 0.0},
+        "dhw": {"max": 500.0, "p4": [100.0, 100.0], "base": 0.0},
+        "total": {"max": 1500.0, "base": 0.0},
+    }
+    client = RemoconClient(
+        email="e@example.com", password="pw", gateway_id="GW123", zone="1",
+        persisted_lifetime=persisted,
+    )
+    assert client.last_lifetime_energy == (1000.0, 500.0, 1500.0)
+    assert client.lifetime_rollover["ch"]["p4"] == [500.0, 200.0, 300.0]
+
+    report_b = _rollover_report(
+        [200.0, 300.0, 400.0], [12.0] * 31, [100.0, 150.0], [8.0] * 30
+    )
+    data = RemoconData()
+    RemoconClient._apply_consumption(
+        data, report_b, client.last_lifetime_energy, client.lifetime_rollover
+    )
+    assert data.energy_consumed_ch_lifetime_kwh == 1372.0  # 500 base + 872 raw
+    assert client.lifetime_rollover["ch"]["base"] == 500.0
+    # dhw: one 100 kWh month dropped -> base 100, published 100 + (100 + 240)
+    assert data.energy_consumed_dhw_lifetime_kwh == 440.0
+    assert data.energy_consumed_total_lifetime_kwh == round(1372.0 + 440.0, 4)
+
+
+def test_lifetime_full_year_rollover_drop():
+    """p=4 shrinks 23 -> 12 entries (m=12 dropped): the base offset grows by the
+    sum of the dropped year and the counter continues above the stored max."""
+    rollover = {"ch": {"p4": [10.0] * 23, "base": 0.0}}
+    report_a = _rollover_report([10.0] * 23, [5.0] * 30)
+    data = RemoconData()
+    RemoconClient._apply_consumption(data, report_a, (None, None, None), rollover)
+    max_ch = data.energy_consumed_ch_lifetime_kwh  # 220 + 150 = 370.0
+    assert max_ch == 370.0
+
+    report_b = _rollover_report([10.0] * 11 + [12.0], [6.0] * 31)  # 12 entries
+    data2 = RemoconData()
+    RemoconClient._apply_consumption(data2, report_b, (max_ch, None, None), rollover)
+    raw = round(sum([10.0] * 11) + sum([6.0] * 31), 4)  # 110 + 186 = 296.0
+    assert data2.energy_consumed_ch_lifetime_kwh == round(120.0 + raw, 4) == 416.0
+    assert rollover["ch"]["base"] == pytest.approx(120.0)  # sum of dropped year
+
+
+def test_lifetime_non_suffix_p4_freezes_at_max(caplog):
+    """p=4 does not prefix-match (revised history/glitch): freeze at the
+    persisted max with a warning, never publish a decrease."""
+    rollover = {"ch": {"p4": [500.0, 200.0, 300.0], "base": 0.0}}
+    report_a = _rollover_report([500.0, 200.0, 300.0], [10.0] * 30)
+    data = RemoconData()
+    RemoconClient._apply_consumption(data, report_a, (None, None, None), rollover)
+    max_ch = data.energy_consumed_ch_lifetime_kwh
+
+    # first month changed (lower), not dropped -> no prefix match
+    report_b = _rollover_report([400.0, 200.0, 300.0], [12.0] * 31)
+    data2 = RemoconData()
+    with caplog.at_level(logging.WARNING):
+        RemoconClient._apply_consumption(data2, report_b, (max_ch, None, None), rollover)
+    assert data2.energy_consumed_ch_lifetime_kwh == max_ch
+    assert "keeping the last known value" in caplog.text
+    assert rollover["ch"]["base"] == 0.0  # no rollover offset applied
+
+
+def test_lifetime_reset_freezes_at_max(caplog):
+    """Simulated factory reset (tiny non-matching sequences): frozen at max."""
+    rollover = {"ch": {"p4": [500.0, 200.0, 300.0], "base": 0.0}}
+    report_a = _rollover_report([500.0, 200.0, 300.0], [10.0] * 30)
+    data = RemoconData()
+    RemoconClient._apply_consumption(data, report_a, (None, None, None), rollover)
+    max_ch = data.energy_consumed_ch_lifetime_kwh
+
+    reset = _rollover_report([1.0], [0.5])
+    data2 = RemoconData()
+    with caplog.at_level(logging.WARNING):
+        RemoconClient._apply_consumption(data2, reset, (max_ch, None, None), rollover)
+    assert data2.energy_consumed_ch_lifetime_kwh == max_ch
+    assert "keeping the last known value" in caplog.text
+
+
+def test_lifetime_fresh_install_decrease_passes_through():
+    """Fresh install (nothing stored): behavior identical to today's clamp —
+    with prev=None a decreasing reconstruction is published as-is."""
+    report = _rollover_report([1.0], [0.5])
+    data = RemoconData()
+    RemoconClient._apply_consumption(data, report)
+    assert data.energy_consumed_ch_lifetime_kwh == 0.5
+    smaller = _rollover_report([0.5], [0.1])
+    data2 = RemoconData()
+    RemoconClient._apply_consumption(data2, smaller)
+    assert data2.energy_consumed_ch_lifetime_kwh == 0.1
+
+
+class _FakeStore:
+    """In-memory stand-in for homeassistant.helpers.storage.Store."""
+
+    def __init__(self, data=None):
+        self._data = data
+        self.saved = None
+
+    async def async_load(self):
+        return self._data
+
+    def async_delay_save(self, data):
+        self.saved = data
+
+
+def _bare_coordinator(client, store):
+    """Coordinator without the DataUpdateCoordinator base (unit tests)."""
+    from custom_components.elco_remocon.coordinator import ElcoRemoconCoordinator
+
+    coord = ElcoRemoconCoordinator.__new__(ElcoRemoconCoordinator)
+    coord.client = client
+    coord._lifetime_store = store
+    coord._stored_lifetime = None
+    return coord
+
+
+def test_lifetime_store_round_trip_save_load_seed():
+    """Persist after a poll -> simulated restart -> load seeds a fresh client
+    with the stored max, p4 copy and base offset."""
+    client = make_client()
+    client._flat_api = True
+    items = flat_items_from_fixture()
+
+    def fake_request(method, path, **kwargs):
+        if "consSequencesApi8" in path:
+            return load_fixture()["consumption"]
+        if "menuItems=" in path:
+            return []
+        if "dataItems" in path:
+            return {"items": []}
+        return _flat_response(items)
+
+    with patch.object(client, "_request", side_effect=fake_request):
+        client.get_data()
+
+    report = consumption_from_fixture()
+    exp_ch = _expected_lifetime(report, CONSUMPTION_KIND_CH)
+    store = _FakeStore()
+    coord = _bare_coordinator(client, store)
+    asyncio.run(coord.async_persist_lifetime())
+
+    assert store.saved is not None
+    assert store.saved["ch"]["max"] == exp_ch
+    assert store.saved["ch"]["p4"] == report[(CONSUMPTION_KIND_CH, 4)]
+    assert store.saved["total"]["max"] == round(
+        exp_ch + _expected_lifetime(report, CONSUMPTION_KIND_DHW), 4
+    )
+
+    # simulated HA restart: new client + coordinator over the saved data
+    store2 = _FakeStore(data=store.saved)
+    client2 = make_client()
+    coord2 = _bare_coordinator(client2, store2)
+    asyncio.run(coord2.async_load_persisted_lifetime())
+    assert client2.last_lifetime_energy[0] == exp_ch
+    assert client2.last_lifetime_energy[2] == store.saved["total"]["max"]
+    assert client2.lifetime_rollover["ch"]["p4"] == report[(CONSUMPTION_KIND_CH, 4)]
+
+
+def test_lifetime_startup_carry_over_with_failing_metering_poll():
+    """After a restart with persisted state, the first refresh whose metering
+    poll fails still shows the persisted max (carried over), not unknown."""
+    report = consumption_from_fixture()
+    persisted = {
+        "ch": {
+            "max": _expected_lifetime(report, CONSUMPTION_KIND_CH),
+            "p4": report[(CONSUMPTION_KIND_CH, 4)],
+            "base": 0.0,
+        },
+        "dhw": {
+            "max": _expected_lifetime(report, CONSUMPTION_KIND_DHW),
+            "p4": report[(CONSUMPTION_KIND_DHW, 4)],
+            "base": 0.0,
+        },
+        "total": {"max": 6104.955, "base": 0.0},
+    }
+    client = RemoconClient(
+        email="e@example.com", password="pw", gateway_id="GW123", zone="1",
+        persisted_lifetime=persisted,
+    )
+    client._flat_api = True
+    items = flat_items_from_fixture()
+
+    def fake_request(method, path, **kwargs):
+        if "consSequencesApi8" in path:
+            raise RuntimeError("metering unavailable")
+        if "menuItems=" in path:
+            return []
+        if "dataItems" in path:
+            return {"items": []}
+        return _flat_response(items)
+
+    with patch.object(client, "_request", side_effect=fake_request):
+        data = client.get_data()
+    assert data.energy_consumed_ch_lifetime_kwh == persisted["ch"]["max"]
+    assert data.energy_consumed_dhw_lifetime_kwh == persisted["dhw"]["max"]
+    assert data.energy_consumed_total_lifetime_kwh == persisted["total"]["max"]

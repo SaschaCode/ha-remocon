@@ -129,7 +129,7 @@ entity unique IDs are kept stable.
 | `compressor_freq` | Sensor Hz | `HpCompressorFreq` | Compressor frequency (not exposed by Aerotop MONO) |
 | `heating_curve_offset` | Sensor K | `HeatingFlowOffset` | Heating-curve parallel offset (diagnostic) |
 | `energy_consumed_ch` / `_dhw` / `_total` | Sensor kWh | EM20 `consSequencesApi8` (k=1/2, p=1) | Sum over the last 48 h of 2 h buckets, polled every 15 min |
-| `energy_consumed_ch_lifetime` / `_dhw_lifetime` / `_total_lifetime` | Sensor kWh, `TOTAL_INCREASING` | EM20 `consSequencesApi8` (k=1/2, p=3+p=4) | Cumulative counter reconstructed as sum(completed months except the last) + sum(previous-month days + current-month days); clamped on gateway reset. Usable as an "individual device" in the HA Energy Dashboard |
+| `energy_consumed_ch_lifetime` / `_dhw_lifetime` / `_total_lifetime` | Sensor kWh, `TOTAL_INCREASING` | EM20 `consSequencesApi8` (k=1/2, p=3+p=4) | Cumulative counter reconstructed as sum(completed months except the last) + sum(previous-month days + current-month days); clamped on gateway reset. Usable as an "individual device" in the HA Energy Dashboard. The counter survives HA restarts and gateway month-list rollovers: the maximum seen so far plus a rollover base offset are persisted per config entry, so the value never decreases. Caveat: after a genuine meter/gateway replacement the value freezes at the last maximum until the new counter passes it |
 | `backup_heater` | Binary | menuItem 340 mode 4/5 (booster) | CH backup heater active (menuItem 337 is EMPTY on Aerotop MONO) |
 | `defrost` | Binary | menuItem 340 mode 9/17, or `DefrostActive` | Defrost active |
 | `dhw_request` | Binary | `DhwHeatRequest` | DHW heat request |
