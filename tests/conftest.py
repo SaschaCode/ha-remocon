@@ -105,6 +105,7 @@ vol.Range = lambda min=None, max=None: (lambda v: v)
 
 helpers_config_validation = _module("homeassistant.helpers.config_validation")
 helpers_config_validation.time = lambda v: v
+helpers_config_validation.string = lambda v: v
 helpers_config_validation.ensure_list = lambda v: v if isinstance(v, list) else [v]
 
 helpers = _module("homeassistant.helpers")

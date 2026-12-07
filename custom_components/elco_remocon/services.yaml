@@ -5,6 +5,14 @@ set_time_program:
     optionally for a single weekday only. The write is verified by reading the
     program back from the gateway.
   fields:
+    gateway_id:
+      name: Gateway ID
+      description: >-
+        Target gateway when multiple elco_remocon config entries exist.
+        Leave empty if only one gateway is configured.
+      required: false
+      selector:
+        text:
     program:
       name: Program
       description: Which time program to change.

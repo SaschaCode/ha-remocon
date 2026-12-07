@@ -45,6 +45,7 @@ _DAYS = ("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "satu
 
 SET_TIME_PROGRAM_SCHEMA = vol.Schema({
     vol.Required("program"): vol.In(SERVICE_PROGRAMS),
+    vol.Optional("gateway_id"): cv.string,
     vol.Optional("day"): vol.In(_DAYS),
     vol.Optional("comfort_start"): cv.time,
     vol.Optional("comfort_end"): cv.time,
@@ -54,6 +55,30 @@ SET_TIME_PROGRAM_SCHEMA = vol.Schema({
         vol.Length(min=1, max=3),
     ),
 })
+
+
+def _resolve_coordinator(hass: HomeAssistant, gateway_id: str | None) -> ElcoRemoconCoordinator:
+    """Pick the coordinator a set_time_program call targets.
+
+    The service is registered only once for the whole domain, so with several
+    config entries (multiple gateways) the target must be selected at call
+    time via gateway_id; with a single entry it is used implicitly.
+    """
+    coordinators: dict[str, ElcoRemoconCoordinator] = hass.data.get(DOMAIN, {})
+    if gateway_id is not None:
+        for entry_id, candidate in coordinators.items():
+            entry = hass.config_entries.async_get_entry(entry_id)
+            if entry is not None and entry.data.get(CONF_GATEWAY_ID) == gateway_id:
+                return candidate
+        raise ValueError(f"No elco_remocon config entry for gateway_id {gateway_id!r}")
+    if len(coordinators) == 1:
+        return next(iter(coordinators.values()))
+    if not coordinators:
+        raise ValueError("No elco_remocon config entry is set up")
+    raise ValueError(
+        "Multiple elco_remocon config entries are set up; "
+        "pass gateway_id to select the target gateway"
+    )
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -72,6 +97,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async def handle_set_time_program(call: ServiceCall) -> None:
         """Set a time program: single block (comfort_start/end), optionally
         for one day only, or multiple blocks applied to the whole week."""
+        coordinator = _resolve_coordinator(hass, call.data.get("gateway_id"))
         prog_id = SERVICE_PROGRAMS[call.data["program"]]
         day_name = call.data.get("day")
         day = _DAYS.index(day_name) if day_name else None
@@ -105,10 +131,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise ValueError(str(err)) from err
         await coordinator.async_request_refresh()
 
-    hass.services.async_register(
-        DOMAIN, "set_time_program", handle_set_time_program,
-        schema=SET_TIME_PROGRAM_SCHEMA,
-    )
+    # Service registration is domain-global: register only once, the handler
+    # resolves the target config entry per call via gateway_id.
+    if not hass.services.has_service(DOMAIN, "set_time_program"):
+        hass.services.async_register(
+            DOMAIN, "set_time_program", handle_set_time_program,
+            schema=SET_TIME_PROGRAM_SCHEMA,
+        )
 
     return True
 

@@ -410,6 +410,10 @@
       "name": "Set time program",
       "description": "Set a time program (DHW or heating zone): a single block (comfort_start/comfort_end), optionally for one day only, or multiple blocks for the whole week.",
       "fields": {
+        "gateway_id": {
+          "name": "Gateway ID",
+          "description": "Target gateway when multiple config entries exist; optional with a single gateway"
+        },
         "program": {
           "name": "Program",
           "description": "heating_z1..3 or dhw"

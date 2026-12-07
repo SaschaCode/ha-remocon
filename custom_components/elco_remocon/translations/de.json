@@ -410,6 +410,10 @@
       "name": "Zeitprogramm setzen",
       "description": "Setzt ein Zeitprogramm (Warmwasser oder Heizkreis): ein Block (comfort_start/comfort_end), optional nur fuer einen Tag (day), oder mehrere Bloecke (blocks) fuer die ganze Woche.",
       "fields": {
+        "gateway_id": {
+          "name": "Gateway-ID",
+          "description": "Ziel-Gateway bei mehreren Konfigurationseintraegen; optional bei nur einem Gateway"
+        },
         "program": {
           "name": "Programm",
           "description": "heating_z1..3 oder dhw"

@@ -667,6 +667,9 @@ def _service_hass():
         def async_register(self, domain, service, handler, schema=None):
             services[(domain, service)] = (handler, schema)
 
+        def has_service(self, domain, service):
+            return (domain, service) in services
+
         def async_remove(self, domain, service):
             services.pop((domain, service), None)
 
@@ -751,6 +754,154 @@ def test_service_rejects_day_with_blocks(platforms):
 def test_service_rejects_missing_times(platforms):
     with pytest.raises(ValueError):
         _run_service(platforms, {"program": "dhw"})
+
+
+# ----------------------------------------------------------------------
+# Multi-entry routing: set_time_program must target the entry selected by
+# gateway_id, not whichever entry was set up last (PR #32 Finding 2)
+# ----------------------------------------------------------------------
+
+
+def _multi_entry_hass():
+    """hass stub with real registration bookkeeping (has_service/async_remove)
+    and a config_entries registry addressable via async_get_entry."""
+    import custom_components.elco_remocon as init_mod
+    services = {}
+
+    class _Services:
+        def async_register(self, domain, service, handler, schema=None):
+            services[(domain, service)] = (handler, schema)
+
+        def has_service(self, domain, service):
+            return (domain, service) in services
+
+        def async_remove(self, domain, service):
+            services.pop((domain, service), None)
+
+    async def add_executor_job(fn, *args):
+        return fn(*args)
+
+    async def unload_platforms(*args, **kwargs):
+        return True
+
+    entries = {}
+    hass = types.SimpleNamespace(
+        services=_Services(), async_add_executor_job=add_executor_job,
+        data={init_mod.DOMAIN: {}}, _registered=services,
+    )
+    hass.config_entries = types.SimpleNamespace(
+        async_forward_entry_setups=lambda *a, **k: asyncio.sleep(0),
+        async_get_entry=lambda entry_id: entries.get(entry_id),
+        async_unload_platforms=unload_platforms,
+    )
+    return hass, services, entries
+
+
+def _setup_entry(hass, entries, entry_id, gateway_id, calls):
+    import custom_components.elco_remocon as init_mod
+    coordinator = types.SimpleNamespace(
+        client=types.SimpleNamespace(
+            set_time_prog_week=lambda p, b: calls.append((entry_id, "week", p, b)),
+            set_time_prog_slice=lambda p, d, s, e: calls.append((entry_id, "day", p, d, s, e)),
+        ),
+        async_request_refresh=lambda: asyncio.sleep(0),
+        async_config_entry_first_refresh=lambda: asyncio.sleep(0),
+    )
+    entry = types.SimpleNamespace(
+        entry_id=entry_id,
+        data={"email": "e", "password": "p", "gateway_id": gateway_id, "zone": "1"},
+        async_on_unload=lambda fn: None,
+        add_update_listener=lambda fn: {"unsub": lambda: None},
+    )
+    entries[entry_id] = entry
+    with patch.object(init_mod, "ElcoRemoconCoordinator", lambda hass, entry: coordinator):
+        asyncio.run(init_mod.async_setup_entry(hass, entry))
+    return entry
+
+
+def _call_service(services, data):
+    import custom_components.elco_remocon as init_mod
+    handler, _ = services[(init_mod.DOMAIN, "set_time_program")]
+    asyncio.run(handler(types.SimpleNamespace(data=data)))
+
+
+def _two_entry_setup():
+    hass, services, entries = _multi_entry_hass()
+    calls = []
+    entry_a = _setup_entry(hass, entries, "entry_a", "GW_A", calls)
+    entry_b = _setup_entry(hass, entries, "entry_b", "GW_B", calls)
+    return hass, services, entries, entry_a, entry_b, calls
+
+
+def test_service_registered_once_across_multiple_entries(platforms):
+    import custom_components.elco_remocon as init_mod
+    hass, services, *_ = _two_entry_setup()
+    key = (init_mod.DOMAIN, "set_time_program")
+    assert hass.services.has_service(*key)
+    assert list(services.keys()).count(key) == 1
+
+
+def test_service_with_gateway_id_routes_to_matching_entry_only(platforms):
+    from datetime import time as dt_time
+    _, services, _, _, _, calls = _two_entry_setup()
+    _call_service(services, {
+        "program": "dhw", "gateway_id": "GW_A",
+        "comfort_start": dt_time(6, 0), "comfort_end": dt_time(8, 0),
+    })
+    assert calls == [("entry_a", "week", 7, [("06:00", "08:00")])]
+
+    calls.clear()
+    _call_service(services, {
+        "program": "heating_z1", "gateway_id": "GW_B", "day": "monday",
+        "comfort_start": dt_time(17, 0), "comfort_end": dt_time(22, 0),
+    })
+    assert calls == [("entry_b", "day", 1, 1, "17:00", "22:00")]
+
+
+def test_service_without_gateway_id_raises_with_multiple_entries(platforms):
+    from datetime import time as dt_time
+    _, services, _, _, _, calls = _two_entry_setup()
+    with pytest.raises(ValueError, match="gateway_id"):
+        _call_service(services, {
+            "program": "dhw",
+            "comfort_start": dt_time(6, 0), "comfort_end": dt_time(8, 0),
+        })
+    assert calls == []
+
+
+def test_service_without_gateway_id_uses_single_entry(platforms):
+    from datetime import time as dt_time
+    hass, services, entries = _multi_entry_hass()
+    calls = []
+    _setup_entry(hass, entries, "entry_a", "GW_A", calls)
+    _call_service(services, {
+        "program": "dhw",
+        "comfort_start": dt_time(6, 0), "comfort_end": dt_time(8, 0),
+    })
+    assert calls == [("entry_a", "week", 7, [("06:00", "08:00")])]
+
+
+def test_service_with_unknown_gateway_id_raises(platforms):
+    from datetime import time as dt_time
+    _, services, _, _, _, calls = _two_entry_setup()
+    with pytest.raises(ValueError, match="No elco_remocon config entry for gateway_id"):
+        _call_service(services, {
+            "program": "dhw", "gateway_id": "GW_UNKNOWN",
+            "comfort_start": dt_time(6, 0), "comfort_end": dt_time(8, 0),
+        })
+    assert calls == []
+
+
+def test_service_removed_after_all_entries_unloaded(platforms):
+    import custom_components.elco_remocon as init_mod
+    hass, services, _, entry_a, entry_b, _ = _two_entry_setup()
+    key = (init_mod.DOMAIN, "set_time_program")
+    assert hass.services.has_service(*key)
+
+    asyncio.run(init_mod.async_unload_entry(hass, entry_a))
+    assert hass.services.has_service(*key)  # one entry still loaded
+    asyncio.run(init_mod.async_unload_entry(hass, entry_b))
+    assert not hass.services.has_service(*key)
 
 
 # ----------------------------------------------------------------------
