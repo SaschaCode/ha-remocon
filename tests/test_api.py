@@ -17,6 +17,7 @@ from custom_components.elco_remocon.api import (
     RemoconConnectionError,
     RemoconData,
     RemoconDataError,
+    iter_plan_days,
 )
 
 GOOD_RESPONSE = {"ok": True, "data": {"plantData": {}, "zoneData": {}}}
@@ -1952,6 +1953,298 @@ def test_set_time_prog_slice_rejects_bad_day_and_times():
             client.set_time_prog_slice(7, 1, "08:00", "06:00")
         with pytest.raises(RemoconDataError):
             client.set_time_prog_slice(9, 1, "06:00", "08:00")  # not writable
+
+
+def _posted_day_slices(payload, day):
+    """Merged slices of one day in a POSTed SetTimeProg payload."""
+    merged = []
+    for plan in payload["timeProg"]["weeklyPlan"]["plans"]:
+        for day_num, slices in iter_plan_days(plan):
+            if day_num == day:
+                merged.extend(s for s in slices if isinstance(s, dict))
+    return merged
+
+
+def _split_day_prog_data():
+    """Monday (day 1) split across TWO plan entries: morning + evening block."""
+    return {
+        "timeProg": {
+            "progId": 7,
+            "weeklyPlan": {
+                "allowedTemp": [0, 1],
+                "maxSwitches": 6,
+                "plans": [
+                    {"days": [
+                        {"day": 1, "slices": [
+                            {"from": 0, "temp": 0},
+                            {"from": 360, "temp": 1},
+                            {"from": 480, "temp": 0},
+                        ]},
+                    ] + [
+                        {"day": d, "slices": [{"from": 0, "temp": 0}]}
+                        for d in (0, 2, 3, 4, 5, 6)
+                    ]},
+                    {"days": [
+                        {"day": 1, "slices": [
+                            {"from": 1020, "temp": 1},
+                            {"from": 1320, "temp": 0},
+                        ]},
+                    ]},
+                ],
+            },
+        },
+    }
+
+
+def test_set_time_prog_slice_preserves_day_split_across_plan_entries():
+    """Finding 1a: a weekday split over multiple plan entries must keep ALL
+    its slices when another day is written (old code overwrote them)."""
+    client = _flat_client()
+    calls = []
+
+    def fake_request(method, path, **kwargs):
+        calls.append((path, kwargs.get("json")))
+        if "SetTimeProg" in path:
+            return {"ok": True}
+        if "GetData" in path:
+            return _timeprog_response(_split_day_prog_data())
+        return GOOD_RESPONSE
+
+    with patch.object(client, "_request", side_effect=fake_request), patch(
+        "custom_components.elco_remocon.api.time.sleep"
+    ):
+        try:
+            client.set_time_prog_slice(7, 2, "06:00", "08:00")
+        except RemoconDataError:
+            pass  # read-back returns the old plan; payload shape is what we assert
+
+    set_calls = [c for c in calls if "SetTimeProg" in c[0]]
+    assert len(set_calls) == 1
+    payload = set_calls[0][1]
+    # Monday keeps BOTH comfort slices from its two plan entries.
+    assert _posted_day_slices(payload, 1) == [
+        {"from": 0, "temp": 0},
+        {"from": 360, "temp": 1},
+        {"from": 480, "temp": 0},
+        {"from": 1020, "temp": 1},
+        {"from": 1320, "temp": 0},
+    ]
+    # Tuesday got the new single block.
+    assert _posted_day_slices(payload, 2) == [
+        {"from": 0, "temp": 0},
+        {"from": 360, "temp": 1},
+        {"from": 480, "temp": 0},
+    ]
+
+
+def test_set_time_prog_slice_preserves_multi_block_unaffected_day():
+    """A day with two comfort blocks (5 slices) must be posted unchanged
+    when another day is edited."""
+    client = _flat_client()
+    calls = []
+    day3_slices = [
+        {"from": 0, "temp": 0},
+        {"from": 360, "temp": 1},
+        {"from": 480, "temp": 0},
+        {"from": 1020, "temp": 1},
+        {"from": 1320, "temp": 0},
+    ]
+    prog = {
+        "timeProg": {"progId": 7, "weeklyPlan": {
+            "allowedTemp": [0, 1], "maxSwitches": 6,
+            "plans": [{"days": [
+                {"day": d, "slices": day3_slices if d == 3 else [{"from": 0, "temp": 0}]}
+                for d in range(7)
+            ]}],
+        }},
+    }
+
+    def fake_request(method, path, **kwargs):
+        calls.append((path, kwargs.get("json")))
+        if "SetTimeProg" in path:
+            return {"ok": True}
+        if "GetData" in path:
+            return _timeprog_response(prog)
+        return GOOD_RESPONSE
+
+    with patch.object(client, "_request", side_effect=fake_request), patch(
+        "custom_components.elco_remocon.api.time.sleep"
+    ):
+        try:
+            client.set_time_prog_slice(7, 4, "06:00", "08:00")
+        except RemoconDataError:
+            pass
+
+    set_calls = [c for c in calls if "SetTimeProg" in c[0]]
+    assert len(set_calls) == 1
+    payload = set_calls[0][1]
+    assert _posted_day_slices(payload, 3) == day3_slices
+    assert _posted_day_slices(payload, 4) == [
+        {"from": 0, "temp": 0},
+        {"from": 360, "temp": 1},
+        {"from": 480, "temp": 0},
+    ]
+
+
+def test_set_time_prog_slice_preserves_split_day_in_flat_plan_shape():
+    """Flat plan shape (days: [ints], plan-level slices) with a day split
+    across two entries must keep all of that day's slices (native_flat path)."""
+    client = _flat_client()
+    calls = []
+    morning = [
+        {"from": 0, "temp": 0},
+        {"from": 360, "temp": 1},
+        {"from": 480, "temp": 0},
+    ]
+    prog = {
+        "timeProg": {"progId": 7, "weeklyPlan": {
+            "allowedTemp": [0, 1], "maxSwitches": 6,
+            "plans": [
+                {"days": [1, 2, 3], "slices": morning},
+                {"days": [1], "slices": [
+                    {"from": 1020, "temp": 1},
+                    {"from": 1320, "temp": 0},
+                ]},
+                {"days": [0, 4, 5, 6], "slices": [{"from": 0, "temp": 0}]},
+            ],
+        }},
+    }
+
+    def fake_request(method, path, **kwargs):
+        calls.append((path, kwargs.get("json")))
+        if "SetTimeProg" in path:
+            return {"ok": True}
+        if "GetData" in path:
+            return _timeprog_response(prog)
+        return GOOD_RESPONSE
+
+    with patch.object(client, "_request", side_effect=fake_request), patch(
+        "custom_components.elco_remocon.api.time.sleep"
+    ):
+        try:
+            client.set_time_prog_slice(7, 2, "06:00", "08:00")
+        except RemoconDataError:
+            pass
+
+    set_calls = [c for c in calls if "SetTimeProg" in c[0]]
+    assert len(set_calls) == 1
+    plans = set_calls[0][1]["timeProg"]["weeklyPlan"]["plans"]
+    # flat shape preserved: every entry has int days + plan-level slices
+    assert all(not isinstance(d, dict) for p in plans for d in p["days"])
+    day1_plan = next(p for p in plans if 1 in p["days"])
+    assert day1_plan["slices"] == morning + [
+        {"from": 1020, "temp": 1},
+        {"from": 1320, "temp": 0},
+    ]
+    day2_plan = next(p for p in plans if 2 in p["days"])
+    assert day2_plan["slices"] == [
+        {"from": 0, "temp": 0},
+        {"from": 360, "temp": 1},
+        {"from": 480, "temp": 0},
+    ]
+
+
+def _single_block_prog_data(max_switches=6):
+    """All 7 days with one comfort block 06:00-17:00."""
+    return {
+        "timeProg": {"progId": 7, "weeklyPlan": {
+            "allowedTemp": [0, 1], "maxSwitches": max_switches,
+            "plans": [{"days": [
+                {"day": d, "slices": [
+                    {"from": 0, "temp": 0},
+                    {"from": 360, "temp": 1},
+                    {"from": 1020, "temp": 0},
+                ]} for d in range(7)
+            ]}],
+        }},
+    }
+
+
+def test_set_time_prog_day_blocks_posts_all_blocks_for_target_day_only():
+    client = _flat_client()
+    calls = []
+    base = _single_block_prog_data()
+    two_block_day3 = [
+        {"from": 0, "temp": 0},
+        {"from": 360, "temp": 1},
+        {"from": 480, "temp": 0},
+        {"from": 1020, "temp": 1},
+        {"from": 1320, "temp": 0},
+    ]
+    updated = {
+        "timeProg": {"progId": 7, "weeklyPlan": {
+            "allowedTemp": [0, 1], "maxSwitches": 6,
+            "plans": [{"days": [
+                {"day": d, "slices": two_block_day3 if d == 3 else [
+                    {"from": 0, "temp": 0},
+                    {"from": 360, "temp": 1},
+                    {"from": 1020, "temp": 0},
+                ]} for d in range(7)
+            ]}],
+        }},
+    }
+    state = {"written": False}
+
+    def fake_request(method, path, **kwargs):
+        calls.append((path, kwargs.get("json")))
+        if "SetTimeProg" in path:
+            state["written"] = True
+            return {"ok": True}
+        if "GetData" in path:
+            if not state["written"]:
+                return _timeprog_response(base)
+            return {"ok": True, "data": updated}
+        return GOOD_RESPONSE
+
+    with patch.object(client, "_request", side_effect=fake_request):
+        client.set_time_prog_day_blocks(7, 3, [("06:00", "08:00"), ("17:00", "22:00")])
+
+    set_calls = [c for c in calls if "SetTimeProg" in c[0]]
+    assert len(set_calls) == 1
+    payload = set_calls[0][1]
+    assert _posted_day_slices(payload, 3) == two_block_day3
+    for d in (0, 1, 2, 4, 5, 6):
+        assert _posted_day_slices(payload, d) == [
+            {"from": 0, "temp": 0},
+            {"from": 360, "temp": 1},
+            {"from": 1020, "temp": 0},
+        ]
+
+
+def test_set_time_prog_day_blocks_rejects_overlapping_or_unsorted_blocks():
+    client = _flat_client()
+    with patch.object(client, "_request", side_effect=AssertionError("no HTTP expected")):
+        with pytest.raises(RemoconDataError):
+            client.set_time_prog_day_blocks(7, 1, [])  # empty
+        with pytest.raises(RemoconDataError):
+            client.set_time_prog_day_blocks(7, 1, [("08:00", "06:00")])  # start >= end
+        with pytest.raises(RemoconDataError):
+            client.set_time_prog_day_blocks(
+                7, 1, [("06:00", "08:00"), ("07:00", "09:00")])  # overlap
+        with pytest.raises(RemoconDataError):
+            client.set_time_prog_day_blocks(
+                7, 1, [("17:00", "22:00"), ("06:00", "08:00")])  # unsorted
+        with pytest.raises(ValueError):
+            client.set_time_prog_day_blocks(7, 1, [("25:00", "26:00")])  # bad HH:MM
+        with pytest.raises(RemoconDataError):
+            client.set_time_prog_day_blocks(9, 1, [("06:00", "08:00")])  # not writable
+
+
+def test_set_time_prog_day_blocks_rejects_too_many_switches():
+    """maxSwitches=2 allows one block (2 switches); two blocks need 4."""
+    client = _flat_client()
+    calls = []
+
+    def fake_request(method, path, **kwargs):
+        calls.append(path)
+        if "GetData" in path:
+            return _timeprog_response(_single_block_prog_data(max_switches=2))
+        return GOOD_RESPONSE
+
+    with patch.object(client, "_request", side_effect=fake_request):
+        with pytest.raises(RemoconDataError, match="switches"):
+            client.set_time_prog_day_blocks(7, 1, [("06:00", "08:00"), ("17:00", "22:00")])
+    assert not any("SetTimeProg" in p for p in calls)
 
 
 def test_get_data_does_not_fetch_time_progs_main_poll_stays_cheap():

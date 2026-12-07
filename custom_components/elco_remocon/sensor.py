@@ -32,9 +32,9 @@ from .api import (
     TIME_PROG_BUFFER_CANDIDATE_IDS,
     TIME_PROG_DHW_ID,
     TIME_PROG_HEATING_IDS,
+    RemoconClient,
     RemoconData,
     _int_or,
-    iter_plan_days,
 )
 from .const import CONF_ZONE, DEFAULT_ZONE, DOMAIN
 from .coordinator import ElcoRemoconCoordinator
@@ -337,15 +337,11 @@ def _prog_day_slices(prog_data: Any, day: int) -> list[dict[str, Any]]:
     """Return the slices of one day across all plan entries of a program.
 
     Tolerates both gateway shapes: per-day dicts (``days: [{day, slices}]``)
-    and flat plan-level entries (``days: [N,...], slices: [...]``).
+    and flat plan-level entries (``days: [N,...], slices: [...]``). Uses the
+    same merge helper as the write path so read and write never disagree.
     """
     weekly = (prog_data.get("timeProg") or {}).get("weeklyPlan") or {}
-    merged: list[dict[str, Any]] = []
-    for plan in weekly.get("plans") or []:
-        for day_num, slices in iter_plan_days(plan):
-            if day_num == day:
-                merged.extend(s for s in slices if isinstance(s, dict))
-    return merged
+    return RemoconClient._merged_day_slices(weekly).get(day, [])
 
 
 def _prog_week_map(prog_data: Any) -> dict[str, Any]:

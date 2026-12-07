@@ -4,7 +4,8 @@ Each writable program (DHW, heating zones) gets, for EVERY weekday
 (0=Sunday .. 6=Saturday, JS Date.getDay() order), ONE start and ONE end
 `time` entity (block 1 of that day). Reading returns that day's current
 comfort window; writing changes only that day via
-RemoconClient.set_time_prog_slice (SetTimeProg, read-back verified).
+RemoconClient.set_time_prog_day_blocks (SetTimeProg, read-back verified),
+keeping the day's other comfort blocks.
 
 Additional blocks (2-3) and whole-week writes are available through the
 `elco_remocon.set_time_program` service (registered in __init__.py).
@@ -29,7 +30,6 @@ from .api import (
     TIME_PROG_HEATING_IDS,
     RemoconClient,
     _int_or,
-    iter_plan_days,
 )
 from .const import CONF_ZONE, DEFAULT_ZONE, DOMAIN
 from .coordinator import ElcoRemoconCoordinator
@@ -58,21 +58,14 @@ def _prog_data(data: Any, prog_id: int) -> Any:
 def _blocks_from_prog(prog_data: Any, day: int) -> list[tuple[int, int]]:
     """Extract comfort blocks (start, end minutes) from a program's plan
     for one day. Merges the day's slices across all plan entries (the
-    gateway may split one day over several plans)."""
+    gateway may split one day over several plans) via the same helper the
+    write path uses."""
     weekly = (prog_data.get("timeProg") or {}).get("weeklyPlan") or {}
     allowed = weekly.get("allowedTemp") or [0, 1]
     if 1 not in allowed:
         return []
     comfort_idx = allowed.index(1)
-    slices: list[dict[str, Any]] = []
-    for plan in weekly.get("plans") or []:
-        for day_num, raw in iter_plan_days(plan):
-            if day_num == day:
-                slices.extend(s for s in raw if isinstance(s, dict))
-    try:
-        slices = sorted(slices, key=lambda s: _int_or(s.get("from"), 0))
-    except (TypeError, ValueError):
-        pass
+    slices = RemoconClient._merged_day_slices(weekly).get(day, [])
     blocks: list[tuple[int, int]] = []
     open_start: int | None = None
     for s in slices:
@@ -162,7 +155,7 @@ class ElcoScheduleTime(CoordinatorEntity[ElcoRemoconCoordinator], TimeEntity):
         return _minutes_to_time(start if self._part == "start" else end)
 
     async def async_set_value(self, value: dt_time) -> None:
-        """Write this day's block 1 start/end, changing only that day."""
+        """Write this day's block 1 start/end, keeping the day's other blocks."""
         prog_data = _prog_data(self.coordinator.data, self._prog_id)
         if prog_data is None:
             raise ValueError("Time program is not available on this gateway")
@@ -173,8 +166,20 @@ class ElcoScheduleTime(CoordinatorEntity[ElcoRemoconCoordinator], TimeEntity):
             start = minutes
         else:
             end = minutes
-        hhmm = (RemoconClient._minutes_to_str(start), RemoconClient._minutes_to_str(end))
+        if start >= end:
+            raise ValueError(
+                f"Comfort start ({RemoconClient._minutes_to_str(start)}) must be "
+                f"before end ({RemoconClient._minutes_to_str(end)})"
+            )
+        blocks[0] = (start, end)
+        hhmm_blocks = [
+            (RemoconClient._minutes_to_str(s), RemoconClient._minutes_to_str(e))
+            for s, e in blocks
+        ]
         await self.hass.async_add_executor_job(
-            self.coordinator.client.set_time_prog_slice, self._prog_id, self._day, *hhmm
+            self.coordinator.client.set_time_prog_day_blocks,
+            self._prog_id,
+            self._day,
+            hhmm_blocks,
         )
         await self.coordinator.async_request_refresh()

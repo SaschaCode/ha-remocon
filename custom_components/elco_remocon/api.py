@@ -1259,6 +1259,25 @@ class RemoconClient:
             raise ValueError(f"Invalid time {value!r}, expected HH:MM")
         return hours * 60 + minutes
 
+    @staticmethod
+    def _merged_day_slices(weekly: dict[str, Any]) -> dict[int, list[dict[str, Any]]]:
+        """Merge each weekday's slices across ALL plan entries of a weeklyPlan.
+
+        The gateway may split one weekday over several entries of
+        ``weeklyPlan.plans``; extending (not overwriting) keeps every slice.
+        Each day's slices are sorted by their ``from`` minute so the read
+        and write paths can never disagree about a day's slices.
+        """
+        day_slices: dict[int, list[dict[str, Any]]] = {}
+        for plan in weekly.get("plans") or []:
+            for day_num, slices in iter_plan_days(plan):
+                day_slices.setdefault(day_num, []).extend(
+                    s for s in slices if isinstance(s, dict)
+                )
+        for slices in day_slices.values():
+            slices.sort(key=lambda s: _int_or(_as_dict(s).get("from"), 0))
+        return day_slices
+
     def set_time_prog_slice(
         self, prog_id: int, day: int, comfort_start: str, comfort_end: str
     ) -> None:
@@ -1308,20 +1327,103 @@ class RemoconClient:
             {"from": start, "temp": comfort_idx},
             {"from": end, "temp": reduced_idx},
         ]
-        day_slices: dict[int, list[dict[str, Any]]] = {}
-        for plan in weekly.get("plans") or []:
-            for day_num, slices in iter_plan_days(plan):
-                day_slices[day_num] = [s for s in slices if isinstance(s, dict)]
+        # Merge each day's slices across ALL plan entries (a weekday may be
+        # split over several entries) before replacing the target day, so
+        # unaffected days keep their full slice list.
+        day_slices = self._merged_day_slices(weekly)
         day_slices[day] = new_slices
+        self._write_time_prog(prog_id, weekly, day_slices, day, new_slices)
+
+    def set_time_prog_day_blocks(
+        self, prog_id: int, day: int, blocks: list[tuple[str, str]]
+    ) -> None:
+        """Replace one day's slices with ALL given comfort blocks:
+        [{0: reduced}, {s1: comfort}, {e1: reduced}, {s2: comfort}, ...].
+
+        Unlike set_time_prog_slice (single block), the day's additional
+        blocks are preserved. ``blocks`` must be sorted, non-overlapping
+        (start before end) HH:MM pairs, and 2*len(blocks) switches must fit
+        into the program's maxSwitches. Only the target day changes; every
+        other day's merged slices are kept as-is.
+        """
+        if prog_id not in TIME_PROG_WRITABLE_IDS:
+            raise RemoconDataError(
+                f"Time program {prog_id} is not writable on this gateway"
+            )
+        if not (0 <= day <= 6):
+            raise RemoconDataError(f"Invalid day {day}, expected 0 (Sunday) - 6")
+        if not blocks:
+            raise RemoconDataError("At least one time block is required")
+        parsed: list[tuple[int, int]] = []
+        for start, end in blocks:
+            start_m = self._str_to_minutes(start)
+            end_m = self._str_to_minutes(end)
+            if start_m >= end_m:
+                raise RemoconDataError(
+                    f"Block start ({start}) must be before end ({end})"
+                )
+            parsed.append((start_m, end_m))
+        for (s1, e1), (s2, _) in zip(parsed, parsed[1:]):
+            if s2 < e1:
+                raise RemoconDataError(
+                    "Time blocks must be sorted and must not overlap"
+                )
+
+        current = self.get_time_prog(prog_id)
+        if current is None:
+            raise RemoconDataError(f"Time program {prog_id} is not available")
+        weekly = current["timeProg"]["weeklyPlan"]
+        allowed_temp = weekly.get("allowedTemp") or [0, 1]
+        if 1 not in allowed_temp:
+            raise RemoconDataError("Gateway program has no comfort temperature level")
+        reduced_idx = allowed_temp.index(0) if 0 in allowed_temp else 0
+        comfort_idx = allowed_temp.index(1)
+        max_switches = _int_or(weekly.get("maxSwitches"), 6)
+        if max_switches <= 0:
+            # Live gateways report maxSwitches: 0 even though they accept
+            # writes; 0 must not be treated as "no switches allowed".
+            max_switches = 6
+        if 2 * len(parsed) > max_switches:
+            raise RemoconDataError(
+                f"{len(parsed)} blocks need {2 * len(parsed)} switches, "
+                f"program allows {max_switches}"
+            )
+
+        new_slices = [{"from": 0, "temp": reduced_idx}]
+        for start_m, end_m in parsed:
+            new_slices.append({"from": start_m, "temp": comfort_idx})
+            new_slices.append({"from": end_m, "temp": reduced_idx})
+
+        day_slices = self._merged_day_slices(weekly)
+        day_slices[day] = new_slices
+        self._write_time_prog(prog_id, weekly, day_slices, day, new_slices)
+
+    def _write_time_prog(
+        self,
+        prog_id: int,
+        weekly: dict[str, Any],
+        day_slices: dict[int, list[dict[str, Any]]],
+        verify_day: int,
+        expected_slices: list[dict[str, Any]],
+    ) -> None:
+        """POST a rebuilt weeklyPlan and verify the target day by read-back.
+
+        ``day_slices`` maps weekdays to their slice lists; days with
+        identical slices are regrouped into one plan entry (web UI shape),
+        preserving the gateway's native flat/per-day plan shape.
+        """
+        allowed_temp = weekly.get("allowedTemp") or [0, 1]
+        reduced_idx = allowed_temp.index(0) if 0 in allowed_temp else 0
+        default_slices = [{"from": 0, "temp": reduced_idx}]
         # Ensure every weekday has an entry, even if the gateway's plan
         # omitted it (KeyError otherwise when regrouping).
         for day_num in range(7):
-            day_slices.setdefault(day_num, [{"from": 0, "temp": reduced_idx}])
+            day_slices.setdefault(day_num, default_slices)
 
         # Regroup days with identical slices into plan entries (web UI shape).
         groups: list[tuple[tuple, list[int]]] = []
         for day_num in range(7):
-            slices = day_slices.get(day_num, [{"from": 0, "temp": reduced_idx}])
+            slices = day_slices.get(day_num, default_slices)
             key = tuple(
                 (_as_dict(s).get("from"), _as_dict(s).get("temp")) for s in slices
             )
@@ -1366,22 +1468,20 @@ class RemoconClient:
             message = response.get("message") if isinstance(response, dict) else None
             raise RemoconDataError(message or "SetTimeProg rejected the write")
 
-        # Read-back verification.
+        # Read-back verification against the merged slices of the target day.
+        want = [(_as_dict(s).get("from"), _as_dict(s).get("temp")) for s in expected_slices]
         for attempt in range(3):
             verified = self.get_time_prog(prog_id)
             if verified is not None:
-                for plan in _as_dict(verified["timeProg"]["weeklyPlan"]).get("plans") or []:
-                    for day_num, slices in iter_plan_days(plan):
-                        if day_num == day:
-                            got = [(_as_dict(s).get("from"), _as_dict(s).get("temp"))
-                                   for s in slices]
-                            want = [(s["from"], s["temp"]) for s in new_slices]
-                            if got == want:
-                                self._last_time_progs[prog_id] = verified
-                                return
+                verified_weekly = _as_dict(verified["timeProg"]).get("weeklyPlan") or {}
+                got_slices = self._merged_day_slices(verified_weekly).get(verify_day, [])
+                got = [(_as_dict(s).get("from"), _as_dict(s).get("temp")) for s in got_slices]
+                if got == want:
+                    self._last_time_progs[prog_id] = verified
+                    return
             time.sleep(1)
         raise RemoconDataError(
-            f"Write to time program {prog_id} day {day} could not be confirmed"
+            f"Write to time program {prog_id} day {verify_day} could not be confirmed"
         )
 
     def set_time_prog_week(
