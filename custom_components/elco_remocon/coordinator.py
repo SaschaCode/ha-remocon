@@ -83,11 +83,12 @@ class ElcoRemoconCoordinator(DataUpdateCoordinator[RemoconData]):
     async def async_persist_lifetime(self) -> None:
         """Merge the current lifetime values into the persisted store.
 
-        Stored shape v1: {"ch"/"dhw": {"max", "p3", "p4", "base"}, "total":
-        {"max", "base"}}. Maxima merge with max() against the stored values;
-        the p3 day-list copy, the p4 month-list copy and the rollover base
-        offset are written together with the max in one debounced save so a
-        restart between rollover and save cannot reintroduce the drop.
+        Stored shape v1: {"ch"/"dhw": {"max", "p3_days", "p4", "base"},
+        "total": {"max", "base"}}. Maxima merge with max() against the stored
+        values; the completed-day list copy (p3[:-1]; p3[-1] is frozen
+        intraday), the p4 month-list copy and the rollover base offset are
+        written together with the max in one debounced save so a restart
+        between rollover and save cannot reintroduce the drop.
         """
         current = self.client.last_lifetime_energy
         rollover = self.client.lifetime_rollover
@@ -105,8 +106,8 @@ class ElcoRemoconCoordinator(DataUpdateCoordinator[RemoconData]):
             if key not in merged:
                 continue
             state = rollover.get(key) or {}
-            if state.get("p3"):
-                merged[key]["p3"] = list(state["p3"])
+            if state.get("p3_days"):
+                merged[key]["p3_days"] = list(state["p3_days"])
             if state.get("p4"):
                 merged[key]["p4"] = list(state["p4"])
             if "base" in state:

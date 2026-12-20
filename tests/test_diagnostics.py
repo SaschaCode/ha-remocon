@@ -7,6 +7,8 @@ these tests never contact Remocon-Net.
 import asyncio
 import json
 import logging
+from datetime import datetime
+from math import ceil
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -142,28 +144,55 @@ def test_consumption_report_empty_leaves_none():
 # ---------------------------------------------------------------------------
 
 
-def _expected_lifetime(report, kind):
-    """sum(p4[:-1]) + sum(p3): p4's last month bucket IS the previous month,
-    which p3 carries at day resolution (plus the current month to date)."""
+# Fixed local wall clock for deterministic "today's p1 buckets" selection:
+# 13:47 local -> ceil(13.783/2) = 7 trailing 2h buckets count as today.
+FIXED_NOW = datetime(2026, 12, 20, 13, 47)
+
+
+def _bucket_count(now, n):
+    hours = now.hour + now.minute / 60.0 + now.second / 3600.0 + now.microsecond / 3.6e9
+    return min(n, max(1, ceil(hours / 2.0)))
+
+
+class _FixedDatetime(datetime):
+    """api.datetime stand-in: now() returns a fixed naive LOCAL wall clock
+    (.astimezone() on a naive datetime keeps the wall-clock fields)."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return FIXED_NOW
+
+
+def _expected_lifetime(report, kind, now=None):
+    """sum(p4[:-1]) + sum(p3[:-1]) + sum(today's p1 buckets): p4's last month
+    bucket IS the previous month, which p3 carries at day resolution; p3's last
+    day bucket is frozen intraday, so the current day comes from the trailing
+    p=1 2h buckets instead. Without p=1 buckets (or without `now`) the frozen
+    p3[-1] is included, as before."""
     months = report[(kind, 4)]
     month_days = report[(kind, 3)]
+    buckets = report.get((kind, 1)) or []
+    if now is not None and buckets:
+        count = _bucket_count(now, len(buckets))
+        return round(sum(months[:-1]) + sum(month_days[:-1]) + sum(buckets[-count:]), 4)
     return round(sum(months[:-1]) + sum(month_days), 4)
 
 
 def test_consumption_report_derives_lifetime_totals():
     report = consumption_from_fixture()
     data = RemoconData()
-    RemoconClient._apply_consumption(data, report)
+    RemoconClient._apply_consumption(data, report, now=FIXED_NOW)
 
-    exp_ch = _expected_lifetime(report, CONSUMPTION_KIND_CH)
-    exp_dhw = _expected_lifetime(report, CONSUMPTION_KIND_DHW)
+    exp_ch = _expected_lifetime(report, CONSUMPTION_KIND_CH, now=FIXED_NOW)
+    exp_dhw = _expected_lifetime(report, CONSUMPTION_KIND_DHW, now=FIXED_NOW)
     assert data.energy_consumed_ch_lifetime_kwh == exp_ch
     assert data.energy_consumed_dhw_lifetime_kwh == exp_dhw
     assert data.energy_consumed_total_lifetime_kwh == round(exp_ch + exp_dhw, 4)
-    # live fixture (2026-11-05): 22 completed months + Oct/Nov day buckets
-    assert data.energy_consumed_ch_lifetime_kwh == pytest.approx(3385.043, abs=1e-3)
-    assert data.energy_consumed_dhw_lifetime_kwh == pytest.approx(2719.912, abs=1e-3)
-    assert data.energy_consumed_total_lifetime_kwh == pytest.approx(6104.955, abs=1e-3)
+    # live fixture (2026-11-05) at FIXED_NOW 13:47 local (7 of 24 p1 buckets
+    # count as today): sum(p4[:-1]) + sum(p3[:-1]) + sum(p1[-7:])
+    assert data.energy_consumed_ch_lifetime_kwh == pytest.approx(3378.75, abs=1e-3)
+    assert data.energy_consumed_dhw_lifetime_kwh == pytest.approx(2715.554, abs=1e-3)
+    assert data.energy_consumed_total_lifetime_kwh == pytest.approx(6094.304, abs=1e-3)
     # the lifetime derivation must not touch the existing 48 h window fields
     ch48 = report[(CONSUMPTION_KIND_CH, CONSUMPTION_PERIOD_BUCKETS)]
     dhw48 = report[(CONSUMPTION_KIND_DHW, CONSUMPTION_PERIOD_BUCKETS)]
@@ -213,7 +242,7 @@ def test_lifetime_is_clamped_on_gateway_reset():
     keep the last known value so TOTAL_INCREASING semantics hold."""
     report = consumption_from_fixture()
     data = RemoconData()
-    RemoconClient._apply_consumption(data, report)
+    RemoconClient._apply_consumption(data, report, now=FIXED_NOW)
     prev = (
         data.energy_consumed_ch_lifetime_kwh,
         data.energy_consumed_dhw_lifetime_kwh,
@@ -229,7 +258,7 @@ def test_lifetime_is_clamped_on_gateway_reset():
         (CONSUMPTION_KIND_DHW, 1): [0.1] * 24,
     }
     data2 = RemoconData()
-    RemoconClient._apply_consumption(data2, reset_report, prev)
+    RemoconClient._apply_consumption(data2, reset_report, prev, now=FIXED_NOW)
     assert data2.energy_consumed_ch_lifetime_kwh == prev[0]
     assert data2.energy_consumed_dhw_lifetime_kwh == prev[1]
     assert data2.energy_consumed_total_lifetime_kwh == prev[2]
@@ -239,7 +268,7 @@ def test_lifetime_is_clamped_on_gateway_reset():
         (CONSUMPTION_KIND_CH, 4): [200.0] * 22,
     }
     data3 = RemoconData()
-    RemoconClient._apply_consumption(data3, grown, prev)
+    RemoconClient._apply_consumption(data3, grown, prev, now=FIXED_NOW)
     assert data3.energy_consumed_ch_lifetime_kwh == round(21 * 200.0 + 200.0, 4)
 
 
@@ -695,10 +724,13 @@ def test_get_data_flat_includes_lifetime_energy_and_carries_it_over():
             return {"items": []}
         return _flat_response(items)
 
+    import custom_components.elco_remocon.api as api_mod
+
     with patch.object(client, "_request", side_effect=fake_request):
-        d1 = client.get_data()
-        exp_ch = _expected_lifetime(report, CONSUMPTION_KIND_CH)
-        exp_dhw = _expected_lifetime(report, CONSUMPTION_KIND_DHW)
+        with patch.object(api_mod, "datetime", _FixedDatetime):
+            d1 = client.get_data()
+        exp_ch = _expected_lifetime(report, CONSUMPTION_KIND_CH, now=FIXED_NOW)
+        exp_dhw = _expected_lifetime(report, CONSUMPTION_KIND_DHW, now=FIXED_NOW)
         assert d1.energy_consumed_ch_lifetime_kwh == exp_ch
         assert d1.energy_consumed_dhw_lifetime_kwh == exp_dhw
         assert d1.energy_consumed_total_lifetime_kwh == round(exp_ch + exp_dhw, 4)
@@ -768,7 +800,7 @@ def test_numeric_sensors_keep_precision():
 # ---------------------------------------------------------------------------
 
 
-def _rollover_report(p4_ch, p3_ch, p4_dhw=None, p3_dhw=None):
+def _rollover_report(p4_ch, p3_ch, p4_dhw=None, p3_dhw=None, p1_ch=None, p1_dhw=None):
     report = {
         (CONSUMPTION_KIND_CH, 4): [float(v) for v in p4_ch],
         (CONSUMPTION_KIND_CH, 3): [float(v) for v in p3_ch],
@@ -777,6 +809,10 @@ def _rollover_report(p4_ch, p3_ch, p4_dhw=None, p3_dhw=None):
         report[(CONSUMPTION_KIND_DHW, 4)] = [float(v) for v in p4_dhw]
     if p3_dhw is not None:
         report[(CONSUMPTION_KIND_DHW, 3)] = [float(v) for v in p3_dhw]
+    if p1_ch is not None:
+        report[(CONSUMPTION_KIND_CH, 1)] = [float(v) for v in p1_ch]
+    if p1_dhw is not None:
+        report[(CONSUMPTION_KIND_DHW, 1)] = [float(v) for v in p1_dhw]
     return report
 
 
@@ -945,20 +981,24 @@ def test_lifetime_store_round_trip_save_load_seed():
             return {"items": []}
         return _flat_response(items)
 
+    import custom_components.elco_remocon.api as api_mod
+
     with patch.object(client, "_request", side_effect=fake_request):
-        client.get_data()
+        with patch.object(api_mod, "datetime", _FixedDatetime):
+            client.get_data()
 
     report = consumption_from_fixture()
-    exp_ch = _expected_lifetime(report, CONSUMPTION_KIND_CH)
+    exp_ch = _expected_lifetime(report, CONSUMPTION_KIND_CH, now=FIXED_NOW)
     store = _FakeStore()
     coord = _bare_coordinator(client, store)
     asyncio.run(coord.async_persist_lifetime())
 
     assert store.saved is not None
     assert store.saved["ch"]["max"] == exp_ch
+    assert store.saved["ch"]["p3_days"] == report[(CONSUMPTION_KIND_CH, 3)][:-1]
     assert store.saved["ch"]["p4"] == report[(CONSUMPTION_KIND_CH, 4)]
     assert store.saved["total"]["max"] == round(
-        exp_ch + _expected_lifetime(report, CONSUMPTION_KIND_DHW), 4
+        exp_ch + _expected_lifetime(report, CONSUMPTION_KIND_DHW, now=FIXED_NOW), 4
     )
 
     # simulated HA restart: new client + coordinator over the saved data
@@ -968,6 +1008,7 @@ def test_lifetime_store_round_trip_save_load_seed():
     asyncio.run(coord2.async_load_persisted_lifetime())
     assert client2.last_lifetime_energy[0] == exp_ch
     assert client2.last_lifetime_energy[2] == store.saved["total"]["max"]
+    assert client2.lifetime_rollover["ch"]["p3_days"] == report[(CONSUMPTION_KIND_CH, 3)][:-1]
     assert client2.lifetime_rollover["ch"]["p4"] == report[(CONSUMPTION_KIND_CH, 4)]
 
 
@@ -977,16 +1018,16 @@ def test_lifetime_startup_carry_over_with_failing_metering_poll():
     report = consumption_from_fixture()
     persisted = {
         "ch": {
-            "max": _expected_lifetime(report, CONSUMPTION_KIND_CH),
+            "max": _expected_lifetime(report, CONSUMPTION_KIND_CH, now=FIXED_NOW),
             "p4": report[(CONSUMPTION_KIND_CH, 4)],
             "base": 0.0,
         },
         "dhw": {
-            "max": _expected_lifetime(report, CONSUMPTION_KIND_DHW),
+            "max": _expected_lifetime(report, CONSUMPTION_KIND_DHW, now=FIXED_NOW),
             "p4": report[(CONSUMPTION_KIND_DHW, 4)],
             "base": 0.0,
         },
-        "total": {"max": 6104.955, "base": 0.0},
+        "total": {"max": 6094.304, "base": 0.0},
     }
     client = RemoconClient(
         email="e@example.com", password="pw", gateway_id="GW123", zone="1",
@@ -1064,11 +1105,14 @@ def test_live_report_shape_p3_len48_p4_len23_derives_lifetime():
     on the sequence lengths."""
     report = _live_shape_report()
     data = RemoconData()
-    RemoconClient._apply_consumption(data, report, (None, None, None), {})
-    exp_ch = round(sum(report[(CONSUMPTION_KIND_CH, 4)][:-1])
-                   + sum(report[(CONSUMPTION_KIND_CH, 3)]), 4)
-    exp_dhw = round(sum(report[(CONSUMPTION_KIND_DHW, 4)][:-1])
-                    + sum(report[(CONSUMPTION_KIND_DHW, 3)]), 4)
+    RemoconClient._apply_consumption(data, report, (None, None, None), {}, now=FIXED_NOW)
+    # p3[-1] is frozen intraday: the current day comes from today's p1 buckets
+    exp_ch = _expected_lifetime(report, CONSUMPTION_KIND_CH, now=FIXED_NOW)
+    exp_dhw = _expected_lifetime(report, CONSUMPTION_KIND_DHW, now=FIXED_NOW)
+    count = _bucket_count(FIXED_NOW, 24)
+    assert exp_ch == round(sum(report[(CONSUMPTION_KIND_CH, 4)][:-1])
+                           + sum(report[(CONSUMPTION_KIND_CH, 3)][:-1])
+                           + sum(report[(CONSUMPTION_KIND_CH, 1)][-count:]), 4)
     assert data.energy_consumed_ch_lifetime_kwh == exp_ch
     assert data.energy_consumed_dhw_lifetime_kwh == exp_dhw
     assert data.energy_consumed_total_lifetime_kwh == round(exp_ch + exp_dhw, 4)
@@ -1275,7 +1319,7 @@ def test_lifetime_p3_p4_calendar_boundary_does_not_double_count():
     appended_p4 = old_p4 + [124.0]
 
     def run(polls):
-        state = {"ch": {"p3": list(old_p3), "p4": list(old_p4), "base": 39.0}}
+        state = {"ch": {"p3_days": old_p3[:-1], "p4": list(old_p4), "base": 39.0}}
         previous = 2414.0
         deltas = []
         for p3, p4 in polls:
@@ -1339,8 +1383,8 @@ def test_lifetime_daily_p3_rollover_adds_dropped_day_to_base():
     p4's last (previous-month) bucket. The dropped day must move into the
     base offset so the published counter keeps increasing."""
     p4 = [500.0, 200.0, 300.0]
-    p3_a = [30.0] + [10.0] * 47  # 48 day buckets; today's partial = 10.0
-    rollover = {"ch": {"p3": list(p3_a), "p4": list(p4), "base": 0.0}}
+    p3_a = [30.0] + [10.0] * 47  # 48 day buckets; last one frozen "today"
+    rollover = {"ch": {"p3_days": p3_a[:-1], "p4": list(p4), "base": 0.0}}
     report_a = _rollover_report(p4, p3_a)
     data_a = RemoconData()
     RemoconClient._apply_consumption(data_a, report_a, (None, None, None), rollover)
@@ -1358,7 +1402,7 @@ def test_lifetime_daily_p3_rollover_adds_dropped_day_to_base():
     assert rollover["ch"]["base"] == 30.0
     assert data_b.energy_consumed_ch_lifetime_kwh == round(30.0 + raw_b, 4) == 1202.0
     assert data_b.energy_consumed_ch_lifetime_kwh > prev
-    assert rollover["ch"]["p3"] == p3_b
+    assert rollover["ch"]["p3_days"] == p3_b[:-1]
 
 
 def test_lifetime_polls_after_p3_rollover_keep_increasing(caplog):
@@ -1368,7 +1412,7 @@ def test_lifetime_polls_after_p3_rollover_keep_increasing(caplog):
     value forever (HA energy dashboard: "Nicht erfasster Verbrauch")."""
     p4 = [500.0, 200.0, 300.0]
     p3_a = [30.0] + [10.0] * 47
-    rollover = {"ch": {"p3": list(p3_a), "p4": list(p4), "base": 0.0}}
+    rollover = {"ch": {"p3_days": p3_a[:-1], "p4": list(p4), "base": 0.0}}
     data_a = RemoconData()
     RemoconClient._apply_consumption(
         data_a, _rollover_report(p4, p3_a), (None, None, None), rollover
@@ -1415,7 +1459,7 @@ def test_lifetime_polls_after_p3_rollover_keep_increasing(caplog):
     # Same-day partial p3 update with repeated buckets: unchanged prior days
     # must not look like a dropped prefix when only today's value grows.
     partial_state = {
-        "ch": {"p3": [10.0] * 48, "p4": list(p4), "base": 0.0}
+        "ch": {"p3_days": [10.0] * 47, "p4": list(p4), "base": 0.0}
     }
     partial_report = _rollover_report(p4, [10.0] * 47 + [15.0])
     partial_data = RemoconData()
@@ -1431,6 +1475,8 @@ def test_lifetime_p3_rollover_after_restart_with_seeded_client():
     p3 rollover after an HA restart and continues increasing."""
     p4 = [500.0, 200.0, 300.0]
     p3_a = [30.0] + [10.0] * 47
+    # legacy v1 store: full p3 list under "p3"; the loader strips the frozen
+    # last element ("today") so p3_days holds the completed days only
     persisted = {
         "ch": {"max": 1200.0, "p3": list(p3_a), "p4": list(p4), "base": 0.0},
         "dhw": {"max": 0.0, "p3": [], "p4": [], "base": 0.0},
@@ -1440,7 +1486,7 @@ def test_lifetime_p3_rollover_after_restart_with_seeded_client():
         email="e@example.com", password="pw", gateway_id="GW123", zone="1",
         persisted_lifetime=persisted,
     )
-    assert client.lifetime_rollover["ch"]["p3"] == p3_a
+    assert client.lifetime_rollover["ch"]["p3_days"] == p3_a[:-1]
     assert client.lifetime_rollover["ch"]["p4"] == p4
 
     p3_b = p3_a[1:] + [2.0]  # oldest day (30 kWh) drops, partial 2 kWh
@@ -1459,7 +1505,7 @@ def test_lifetime_p3_revision_without_prefix_match_still_freezes(caplog):
     the counter still freezes at the last known value with a warning."""
     p4 = [500.0, 200.0, 300.0]
     p3_a = [30.0] + [10.0] * 47
-    rollover = {"ch": {"p3": list(p3_a), "p4": list(p4), "base": 0.0}}
+    rollover = {"ch": {"p3_days": p3_a[:-1], "p4": list(p4), "base": 0.0}}
     data_a = RemoconData()
     RemoconClient._apply_consumption(
         data_a, _rollover_report(p4, p3_a), (None, None, None), rollover
@@ -1481,23 +1527,24 @@ def test_lifetime_p3_revision_without_prefix_match_still_freezes(caplog):
 
 
 def test_persist_lifetime_also_persists_p3_day_list():
-    """The coordinator persist path must write the p3 day-list copy next to
-    p4 and base, so a restart can detect daily p3 rollovers."""
-    p3 = [30.0] + [10.0] * 47
+    """The coordinator persist path must write the completed-day list
+    (p3_days = p3[:-1]) next to p4 and base, so a restart can detect daily
+    p3 rollovers."""
+    p3_days = [30.0] + [10.0] * 46
     client = make_client()
     client._last_lifetime_energy = (1200.0, 0.0, 1200.0)
     client._lifetime_rollover = {
-        "ch": {"p3": list(p3), "p4": [500.0, 200.0, 300.0], "base": 30.0},
-        "dhw": {"p3": [], "p4": [], "base": 0.0},
+        "ch": {"p3_days": list(p3_days), "p4": [500.0, 200.0, 300.0], "base": 30.0},
+        "dhw": {"p3_days": [], "p4": [], "base": 0.0},
     }
     store = _FakeStore()
     coord = _bare_coordinator(client, store)
     asyncio.run(coord.async_persist_lifetime())
 
-    assert store.saved["ch"]["p3"] == p3
+    assert store.saved["ch"]["p3_days"] == p3_days
     assert store.saved["ch"]["p4"] == [500.0, 200.0, 300.0]
     assert store.saved["ch"]["base"] == 30.0
-    assert "p3" not in store.saved["dhw"]  # empty lists are not written
+    assert "p3_days" not in store.saved["dhw"]  # empty lists are not written
 
 
 def test_persist_lifetime_passes_callable_to_store():
@@ -1536,3 +1583,156 @@ def test_persist_lifetime_passes_callable_to_store():
         "dhw": {"max": 500.0, "p4": [50.0], "base": 0.0},
         "total": {"max": 1500.0, "base": 300.0},
     }
+
+
+# ---------------------------------------------------------------------------
+# Intraday lifetime growth from today's p=1 buckets (2026-12-20 incident:
+# p3[-1] is frozen intraday, so the counter was stuck all day; only p=1
+# updates intraday). lifetime = sum(p4[:-1]) + sum(p3[:-1]) + sum(today p1).
+# ---------------------------------------------------------------------------
+
+
+def _intraday_report(p1_ch):
+    p4 = [500.0, 200.0, 300.0]                       # sum(p4[:-1]) = 700
+    p3 = [30.0] + [10.0] * 46 + [26.0]              # p3[-1]=26 frozen today
+    return _rollover_report(p4, p3, p1_ch=p1_ch)    # sum(p3[:-1]) = 490
+
+
+def test_lifetime_intraday_growth_comes_from_todays_p1_buckets(caplog):
+    """p3[-1] constant between two polls, today's p1 buckets grow by X ->
+    the published lifetime grows by exactly X (sensor no longer frozen
+    intraday). FIXED_NOW 13:47 local -> 7 trailing buckets count as today."""
+    rollover = {}
+    p1_a = [1.0] * 17 + [2.0] * 7          # today's 7 buckets sum 14.0
+    data_a = RemoconData()
+    with caplog.at_level(logging.WARNING):
+        RemoconClient._apply_consumption(
+            data_a, _intraday_report(p1_a), (None, None, None), rollover, now=FIXED_NOW
+        )
+    lt_a = data_a.energy_consumed_ch_lifetime_kwh
+    assert lt_a == round(700.0 + 490.0 + 14.0, 4) == 1204.0
+    assert rollover["ch"]["p3_days"] == ([30.0] + [10.0] * 46 + [26.0])[:-1]
+    assert rollover["ch"]["base"] == 0.0
+
+    # same day, later poll: only today's last bucket grew 2.0 -> 5.0 (+3 kWh)
+    p1_b = [1.0] * 17 + [2.0] * 6 + [5.0]  # today's 7 buckets sum 17.0
+    data_b = RemoconData()
+    with caplog.at_level(logging.WARNING):
+        RemoconClient._apply_consumption(
+            data_b, _intraday_report(p1_b), (lt_a, None, None), rollover, now=FIXED_NOW
+        )
+    lt_b = data_b.energy_consumed_ch_lifetime_kwh
+    assert lt_b == round(lt_a + 3.0, 4) == 1207.0
+    assert rollover["ch"]["base"] == 0.0  # no rollover offset intraday
+    assert "gateway reset?" not in caplog.text
+    # the 48 h window field still sums ALL 24 buckets (unchanged behaviour)
+    assert data_b.energy_consumed_ch_kwh == round(sum(p1_b), 4)
+
+
+def test_lifetime_midnight_rollover_p1_resets_and_base_absorbs_dropped_day(caplog):
+    """At local midnight p3 rolls (oldest day drops, yesterday's frozen p3[-1]
+    becomes the last completed day) and today's p1 bucket count resets to 1:
+    the dropped day moves into the base and the published counter continues
+    (previous + new straddling bucket) — no decrease, no freeze."""
+    p4 = [500.0, 200.0, 300.0]
+    p3_a = [30.0] + [10.0] * 46 + [26.0]     # day D: frozen today = 26.0
+    now_a = datetime(2026, 12, 20, 23, 0)    # ceil(23/2) = 12 buckets today
+    p1_a = [0.0] * 12 + [2.0] * 11 + [4.0]   # today's 12 buckets sum 26.0
+    rollover = {}
+    data_a = RemoconData()
+    RemoconClient._apply_consumption(
+        data_a, _rollover_report(p4, p3_a, p1_ch=p1_a),
+        (None, None, None), rollover, now=now_a,
+    )
+    lt_a = data_a.energy_consumed_ch_lifetime_kwh
+    assert lt_a == round(700.0 + 490.0 + 26.0, 4) == 1216.0
+
+    # day D+1, 00:30 local: p3 rolled (oldest 30 dropped, 26 finalized),
+    # today's p1 count = ceil(0.5/2) = 1
+    now_b = datetime(2026, 12, 21, 0, 30)
+    p3_b = p3_a[1:] + [2.0]                  # 26.0 now a completed day
+    p1_b = [0.0] * 23 + [1.0]                # today's single bucket = 1.0
+    data_b = RemoconData()
+    with caplog.at_level(logging.WARNING):
+        RemoconClient._apply_consumption(
+            data_b, _rollover_report(p4, p3_b, p1_ch=p1_b),
+            (lt_a, None, None), rollover, now=now_b,
+        )
+    assert rollover["ch"]["base"] == 30.0    # dropped oldest day absorbed
+    assert rollover["ch"]["p3_days"] == p3_b[:-1]
+    lt_b = data_b.energy_consumed_ch_lifetime_kwh
+    # 700 + (46*10 + 26) + 1 + base 30 = 1217 = previous + 1
+    assert lt_b == round(700.0 + 486.0 + 1.0 + 30.0, 4) == 1217.0
+    assert lt_b == round(lt_a + 1.0, 4)      # no decrease, no freeze
+    assert "gateway reset?" not in caplog.text
+
+
+def test_lifetime_intraday_p1_restart_seeded_from_p3_days_store():
+    """HA restart: a client seeded from the persisted store (p3_days + p4 +
+    base) continues correctly and keeps growing intraday from the p1 buckets."""
+    p4 = [500.0, 200.0, 300.0]
+    p3_b = ([30.0] + [10.0] * 46 + [26.0])[1:] + [2.0]  # day D+1 after rollover
+    persisted = {
+        "ch": {"max": 1217.0, "p3_days": p3_b[:-1], "p4": list(p4), "base": 30.0},
+        "dhw": {"max": 0.0, "p3_days": [], "p4": [], "base": 0.0},
+        "total": {"max": 1217.0, "base": 30.0},
+    }
+    client = RemoconClient(
+        email="e@example.com", password="pw", gateway_id="GW123", zone="1",
+        persisted_lifetime=persisted,
+    )
+    assert client.last_lifetime_energy[0] == 1217.0
+    assert client.lifetime_rollover["ch"]["p3_days"] == p3_b[:-1]
+    assert client.lifetime_rollover["ch"]["base"] == 30.0
+
+    now_b = datetime(2026, 12, 21, 0, 30)    # 1 bucket today
+    p1 = [0.0] * 23 + [2.5]                  # grew to 2.5 kWh since restart
+    data = RemoconData()
+    RemoconClient._apply_consumption(
+        data, _rollover_report(p4, p3_b, p1_ch=p1),
+        client.last_lifetime_energy, client.lifetime_rollover, now=now_b,
+    )
+    # 700 + 486 + 2.5 + base 30 = 1218.5 — continues above the persisted max
+    assert data.energy_consumed_ch_lifetime_kwh == round(1218.5, 4)
+    assert data.energy_consumed_ch_lifetime_kwh > 1217.0
+    assert client.lifetime_rollover["ch"]["base"] == 30.0  # unchanged
+
+
+def test_lifetime_intraday_p1_true_reset_still_freezes(caplog):
+    """True reset (p3_days does not prefix-match) with p1 buckets present:
+    freeze at the last known value with a warning — TOTAL_INCREASING holds."""
+    rollover = {}
+    p1_a = [1.0] * 17 + [2.0] * 7
+    data_a = RemoconData()
+    RemoconClient._apply_consumption(
+        data_a, _intraday_report(p1_a), (None, None, None), rollover, now=FIXED_NOW
+    )
+    prev = data_a.energy_consumed_ch_lifetime_kwh  # 1204.0
+
+    # factory reset: tiny non-matching sequences (p3_days has no prefix match)
+    reset = _rollover_report([1.0], [0.5, 0.5], p1_ch=[0.1] * 24)
+    data_b = RemoconData()
+    with caplog.at_level(logging.WARNING):
+        RemoconClient._apply_consumption(
+            data_b, reset, (prev, None, None), rollover, now=FIXED_NOW
+        )
+    # raw = sum(p4[:-1]) 0 + sum(p3[:-1]) 0.5 + 7 * 0.1 = 1.2 < prev
+    assert data_b.energy_consumed_ch_lifetime_kwh == prev
+    assert "keeping the last known value" in caplog.text
+    assert rollover["ch"]["base"] == 0.0  # no rollover offset applied
+
+
+def test_set_persisted_lifetime_legacy_p3_key_stripped_to_p3_days():
+    """v1 stores written before the intraday-p1 change carry the FULL p3 list
+    under "p3"; its last element is the frozen "today", so the loader seeds
+    p3_days = p3[:-1]. Stores with the new "p3_days" key are used as-is."""
+    client = make_client()
+    client.set_persisted_lifetime({
+        "ch": {"max": 10.0, "p3": [1.0, 2.0, 3.0], "p4": [9.0], "base": 5.0},
+        "dhw": {"max": 1.0, "p3_days": [7.0, 8.0], "p4": [], "base": 0.0},
+        "total": {"max": 11.0, "base": 5.0},
+    })
+    assert client.lifetime_rollover["ch"]["p3_days"] == [1.0, 2.0]
+    assert client.lifetime_rollover["ch"]["p4"] == [9.0]
+    assert client.lifetime_rollover["ch"]["base"] == 5.0
+    assert client.lifetime_rollover["dhw"]["p3_days"] == [7.0, 8.0]

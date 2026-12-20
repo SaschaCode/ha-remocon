@@ -6,7 +6,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from math import isfinite
+from math import ceil, isfinite
 from typing import Any, Literal, Optional
 from urllib.parse import quote
 
@@ -119,6 +119,31 @@ def _persisted_max(entry: Any) -> Optional[float]:
     if isinstance(entry, dict) and entry.get("max") is not None:
         return float(entry["max"])
     return None
+
+
+def _local_now(now: Optional[datetime] = None) -> datetime:
+    """Resolve `now` to a local-time datetime (host TZ = gateway TZ here).
+
+    None means "use the current local time"; an aware datetime is converted to
+    local time; a naive datetime is assumed to already be local wall clock.
+    """
+    if now is None:
+        return datetime.now().astimezone()
+    if now.tzinfo is not None:
+        return now.astimezone()
+    return now
+
+
+def _today_bucket_count(now: datetime) -> int:
+    """Number of trailing 2 h p=1 buckets that belong to the current local day.
+
+    p=1 is the last 24 x 2 h buckets (even-hour aligned); the current day's
+    share is ceil(hours_since_local_midnight / 2) trailing buckets, at least 1
+    (right after midnight the straddling bucket is counted). Live-verified on
+    the Aerotop MONO gateway 2026-12-20: 7 buckets at 12:47Z (local UTC+1).
+    """
+    hours = now.hour + now.minute / 60.0 + now.second / 3600.0 + now.microsecond / 3.6e9
+    return max(1, ceil(hours / 2.0))
 
 DHW_WRITE_REQUIRED_ITEM_IDS = (
     "DhwTimeProgComfortTemp",
@@ -349,9 +374,10 @@ class RemoconClient:
         self._last_lifetime_energy: tuple[Optional[float], Optional[float], Optional[float]] = (
             None, None, None,
         )
-        # Per-kind day/month-list rollover bookkeeping {"ch"/"dhw": {"p3": [...],
-        # "p4": [...], "base": kWh offset}}; seeded from the persisted store on
-        # HA restart.
+        # Per-kind day/month-list rollover bookkeeping {"ch"/"dhw": {"p3_days":
+        # [...], "p4": [...], "base": kWh offset}}; seeded from the persisted
+        # store on HA restart. "p3_days" holds the COMPLETED-day tail p3[:-1]
+        # (p3[-1] is frozen intraday and finalized only at day rollover).
         self._lifetime_rollover: dict[str, dict[str, Any]] = {}
         if persisted_lifetime is not None:
             self.set_persisted_lifetime(persisted_lifetime)
@@ -359,10 +385,12 @@ class RemoconClient:
     def set_persisted_lifetime(self, persisted: dict[str, Any]) -> None:
         """Seed the lifetime clamp and rollover state from the persisted store.
 
-        `persisted` is the v1 store shape {"ch"/"dhw": {"max", "p3", "p4",
+        `persisted` is the v1 store shape {"ch"/"dhw": {"max", "p3_days", "p4",
         "base"}, "total": {"max", "base"}}; missing keys seed as None/empty
-        (stores written before the p3 day list was tracked simply start
-        tracking it from the next poll, base unchanged).
+        (stores written before the day list was tracked simply start tracking
+        it from the next poll, base unchanged). Stores written by older
+        versions carry the full p3 list under "p3"; its last element is the
+        frozen "today", so the completed-day tail is p3[:-1].
         """
         self._last_lifetime_energy = (
             _persisted_max(persisted.get("ch")),
@@ -374,8 +402,12 @@ class RemoconClient:
             entry = persisted.get(key)
             if not isinstance(entry, dict):
                 continue
+            p3_days = entry.get("p3_days")
+            if p3_days is None and entry.get("p3"):
+                # legacy v1 store: full p3 list, last element = frozen today
+                p3_days = entry["p3"][:-1]
             self._lifetime_rollover[key] = {
-                "p3": [float(v) for v in entry.get("p3") or []],
+                "p3_days": [float(v) for v in p3_days or []],
                 "p4": [float(v) for v in entry.get("p4") or []],
                 "base": float(entry.get("base") or 0.0),
             }
@@ -387,7 +419,7 @@ class RemoconClient:
 
     @property
     def lifetime_rollover(self) -> dict[str, dict[str, Any]]:
-        """Per-kind rollover state (last p3 day list, p4 month list + base offset)."""
+        """Per-kind rollover state (last completed-day list, p4 month list + base)."""
         return self._lifetime_rollover
 
     @property
@@ -943,25 +975,39 @@ class RemoconClient:
 
     @staticmethod
     def _lifetime_kwh(
-        report: dict[tuple[int, int], list[float]], kind: int
+        report: dict[tuple[int, int], list[float]],
+        kind: int,
+        now: Optional[datetime] = None,
     ) -> Optional[float]:
         """Reconstruct a cumulative (lifetime) EM20 kWh counter for one kind.
 
         The report has no lifetime total, only windowed sequences
-        (live-verified on Aerotop MONO 2026-11-05):
+        (live-verified on Aerotop MONO 2026-11-05 / 2026-12-20):
           p=4: completed months, the LAST entry being the previous month;
-          p=3: previous-month days followed by current-month days to date;
-          p=2: last 7 days (a tail of p=3); p=1: last 48 h (a tail of p=2).
-        So the lifetime total is sum(p4[:-1]) + sum(p3) — the last p4 month
-        bucket is replaced by p3's day-level data to avoid double counting.
-        Falls back to lower-resolution sequences on young gateways; None when
-        no day/month sequence exists at all.
+          p=3: rolling last 48 days, the LAST entry ("today") FROZEN intraday
+               and finalized only at day rollover;
+          p=2: last 7 days (a tail of p=3); p=1: last 24 x 2 h buckets, which
+               DO update intraday.
+        So the lifetime total is sum(p4[:-1]) + sum(p3[:-1]) + sum(today's p1
+        buckets) — the last p4 month bucket is replaced by p3's day-level data,
+        and the frozen p3[-1] is replaced by the current day's 2 h buckets
+        (the trailing ceil(hours_since_local_midnight / 2) entries of p=1, see
+        _today_bucket_count). Without p=1 buckets the frozen p3[-1] is used
+        instead (old behaviour). Falls back to lower-resolution sequences on
+        young gateways; None when no day/month sequence exists at all.
+        `now` (local wall clock; None = current local time) only selects how
+        many trailing p=1 buckets count as "today" and exists for testability.
         """
         months = report.get((kind, CONSUMPTION_PERIOD_MONTHS)) or []
         month_days = report.get((kind, CONSUMPTION_PERIOD_MONTH_DAYS)) or []
         days = report.get((kind, CONSUMPTION_PERIOD_DAYS)) or []
+        buckets = report.get((kind, CONSUMPTION_PERIOD_BUCKETS)) or []
         if month_days:
-            total = sum(months[:-1]) + sum(month_days)
+            if buckets:
+                count = min(len(buckets), _today_bucket_count(_local_now(now)))
+                total = sum(months[:-1]) + sum(month_days[:-1]) + sum(buckets[-count:])
+            else:
+                total = sum(months[:-1]) + sum(month_days)
         elif months:
             total = sum(months)
         elif days:
@@ -1081,7 +1127,7 @@ class RemoconClient:
             return None
         base = float(state.get("base") or 0.0)
         adjusted = round(value + base, 4)
-        stored_p3 = state.get("p3") or []
+        stored_p3 = state.get("p3_days") or []
         stored_p4 = state.get("p4") or []
         dropped_days, p3_continues = (
             cls._p3_transition(stored_p3, new_p3)
@@ -1139,19 +1185,23 @@ class RemoconClient:
             None, None, None,
         ),
         rollover: dict[str, dict[str, Any]] | None = None,
+        now: Optional[datetime] = None,
     ) -> None:
         """Store EM20 kWh values from the consumption report.
 
         The 48 h fields are the sum over the last 48 h of 2-hour buckets
         (windowed totals, unchanged). The *_lifetime_kwh fields reconstruct a
-        monotonic cumulative counter from the day/month sequences (see
+        monotonic cumulative counter from the day/month/bucket sequences (see
         _lifetime_kwh), clamped against the previously known value so a
         gateway reset cannot decrease them. When `rollover` is given it is a
-        mutable per-kind state ({"ch"/"dhw": {"p3": [...], "p4": [...],
-        "base": ...}}) tracking the last p3 day list, the last p4 month list
-        and the rollover base offset; the last p3/p4 copies and base are
-        updated in place for the persistent store.
+        mutable per-kind state ({"ch"/"dhw": {"p3_days": [...], "p4": [...],
+        "base": ...}}) tracking the last COMPLETED-day list (p3[:-1]; p3[-1]
+        is frozen intraday), the last p4 month list and the rollover base
+        offset; the copies and base are updated in place for the persistent
+        store. `now` (local wall clock; None = current local time) selects how
+        many trailing p=1 buckets count as the current day.
         """
+        now = _local_now(now)
         ch = report.get((CONSUMPTION_KIND_CH, CONSUMPTION_PERIOD_BUCKETS)) or []
         dhw = report.get((CONSUMPTION_KIND_DHW, CONSUMPTION_PERIOD_BUCKETS)) or []
         if ch:
@@ -1164,24 +1214,28 @@ class RemoconClient:
         dhw_p3 = report.get((CONSUMPTION_KIND_DHW, CONSUMPTION_PERIOD_MONTH_DAYS)) or []
         ch_p4 = report.get((CONSUMPTION_KIND_CH, CONSUMPTION_PERIOD_MONTHS)) or []
         dhw_p4 = report.get((CONSUMPTION_KIND_DHW, CONSUMPTION_PERIOD_MONTHS)) or []
+        # p3[-1] is frozen intraday: rollover bookkeeping tracks p3[:-1] only,
+        # the current day comes from the p=1 buckets (see _lifetime_kwh).
+        ch_p3_days = ch_p3[:-1] if ch_p3 else []
+        dhw_p3_days = dhw_p3[:-1] if dhw_p3 else []
         ch_state: dict[str, Any] = {}
         dhw_state: dict[str, Any] = {}
         if rollover is not None:
-            ch_state = rollover.setdefault("ch", {"p3": [], "p4": [], "base": 0.0})
-            dhw_state = rollover.setdefault("dhw", {"p3": [], "p4": [], "base": 0.0})
+            ch_state = rollover.setdefault("ch", {"p3_days": [], "p4": [], "base": 0.0})
+            dhw_state = rollover.setdefault("dhw", {"p3_days": [], "p4": [], "base": 0.0})
         ch_lt = cls._resolve_lifetime(
-            cls._lifetime_kwh(report, CONSUMPTION_KIND_CH),
-            prev_lifetime[0], ch_p3, ch_p4, ch_state, "CH total",
+            cls._lifetime_kwh(report, CONSUMPTION_KIND_CH, now),
+            prev_lifetime[0], ch_p3_days, ch_p4, ch_state, "CH total",
         )
         dhw_lt = cls._resolve_lifetime(
-            cls._lifetime_kwh(report, CONSUMPTION_KIND_DHW),
-            prev_lifetime[1], dhw_p3, dhw_p4, dhw_state, "DHW total",
+            cls._lifetime_kwh(report, CONSUMPTION_KIND_DHW, now),
+            prev_lifetime[1], dhw_p3_days, dhw_p4, dhw_state, "DHW total",
         )
         if rollover is not None:
-            if ch_p3:
-                ch_state["p3"] = list(ch_p3)
-            if dhw_p3:
-                dhw_state["p3"] = list(dhw_p3)
+            if ch_p3_days:
+                ch_state["p3_days"] = list(ch_p3_days)
+            if dhw_p3_days:
+                dhw_state["p3_days"] = list(dhw_p3_days)
             if ch_p4:
                 ch_state["p4"] = list(ch_p4)
             if dhw_p4:
