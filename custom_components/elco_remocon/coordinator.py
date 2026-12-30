@@ -137,10 +137,10 @@ class ElcoRemoconCoordinator(DataUpdateCoordinator[RemoconData]):
             # Opt-in estimated hourly publication on the existing metering
             # cadence (only when this poll fetched a fresh consumption report).
             publisher = getattr(self, "estimated_hourly_publisher", None)
-            if publisher is not None and data.energy_buckets_p1 is not None:
+            if publisher is not None and data.consumption_report is not None:
                 try:
                     await publisher.async_process_report(
-                        data.energy_buckets_p1, datetime.now(timezone.utc)
+                        data.consumption_report, datetime.now(timezone.utc)
                     )
                 except Exception as err:  # noqa: BLE001 - never fail the poll
                     _LOGGER.warning("Estimated hourly publisher failed: %s", err)

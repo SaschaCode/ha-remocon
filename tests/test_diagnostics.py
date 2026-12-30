@@ -7,7 +7,9 @@ these tests never contact Remocon-Net.
 import asyncio
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from zoneinfo import ZoneInfo
 from math import ceil
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +29,12 @@ from custom_components.elco_remocon.config_flow import (
     ElcoRemoconConfigFlow,
     ElcoRemoconOptionsFlow,
 )
+from custom_components.elco_remocon.estimated_hourly_publisher import (
+    EstimatedHourlyPublisher,
+    estimated_hourly_enabled,
+)
+from custom_components.elco_remocon import hourly_energy as he
+from custom_components.elco_remocon.api import CONSUMPTION_PERIOD_BUCKETS, CONSUMPTION_PERIOD_MONTH_DAYS
 from custom_components.elco_remocon.const import (
     CONF_ESTIMATED_HOURLY,
     CONF_SCAN_INTERVAL,
@@ -1780,23 +1788,13 @@ def test_set_persisted_lifetime_legacy_p3_key_stripped_to_p3_days():
 # ---------------------------------------------------------------------------
 # EM20 Estimated Hourly Energy (hourly_energy.py + estimated_hourly_publisher.py)
 #
-# Primary seam (per spec): drive successive raw p=1 consumption reports through
+# Primary seam (per spec): drive successive raw consumption reports through
 # the publisher with a fake durable Store and a fake Recorder writer/reader and
 # assert the externally visible publication requests (statistic IDs, UTC
 # starts, interval states, cumulative sums) plus the durable prepared/committed
 # outcomes. All offline. The thin real-Recorder contract seam lives in
 # tests/test_recorder_contract.py and is NOT covered by these stubs.
 # ---------------------------------------------------------------------------
-from datetime import timedelta, timezone  # noqa: E402
-from decimal import Decimal  # noqa: E402
-from zoneinfo import ZoneInfo  # noqa: E402
-
-from custom_components.elco_remocon import hourly_energy as he  # noqa: E402
-from custom_components.elco_remocon.estimated_hourly_publisher import (  # noqa: E402
-    EstimatedHourlyPublisher,
-    estimated_hourly_enabled,
-)
-
 BERLIN = ZoneInfo("Europe/Berlin")
 
 
@@ -1840,8 +1838,18 @@ def _publisher(recorder=None, store=None, options=None):
     return pub, recorder, store
 
 
-def _p1(ch_vals, dhw_vals):
-    return {he.API_KIND[he.KIND_CH]: list(ch_vals), he.API_KIND[he.KIND_DHW]: list(dhw_vals)}
+def _p1(ch_vals, dhw_vals, p3_ch=None, p3_dhw=None):
+    """Full raw report {(k, p): [kWh]}; p3 day lists enable the independent
+    day-total placement cross-check."""
+    report = {
+        (he.API_KIND[he.KIND_CH], CONSUMPTION_PERIOD_BUCKETS): list(ch_vals),
+        (he.API_KIND[he.KIND_DHW], CONSUMPTION_PERIOD_BUCKETS): list(dhw_vals),
+    }
+    if p3_ch is not None:
+        report[(he.API_KIND[he.KIND_CH], CONSUMPTION_PERIOD_MONTH_DAYS)] = list(p3_ch)
+    if p3_dhw is not None:
+        report[(he.API_KIND[he.KIND_DHW], CONSUMPTION_PERIOD_MONTH_DAYS)] = list(p3_dhw)
+    return report
 
 
 def _sid(kind):
@@ -2021,10 +2029,11 @@ def test_default_off_gate_creates_no_publisher_writes():
     assert getattr(coord, "estimated_hourly_publisher", None) is None
     with patch.object(client, "_request", side_effect=fake_request):
         data = asyncio.run(coord._async_update_data())
-        assert data.energy_buckets_p1 is not None  # raw buckets exposed
+        assert data.consumption_report is not None  # raw report exposed
+        assert (1, 1) in data.consumption_report and (2, 1) in data.consumption_report
         assert calls["cons"] == 1
         data2 = asyncio.run(coord._async_update_data())  # within metering interval
-        assert data2.energy_buckets_p1 is None  # carried over: no fresh report
+        assert data2.consumption_report is None  # carried over: no fresh report
         assert calls["cons"] == 1  # no extra polling
 
 
@@ -2430,14 +2439,93 @@ def test_fresh_metering_fetch_exposes_p1_and_publisher_runs_on_cadence():
 
     with patch.object(client, "_request", side_effect=fake_request):
         data = asyncio.run(coord._async_update_data())
-        assert data.energy_buckets_p1 is not None
-        assert set(data.energy_buckets_p1) == {1, 2}
+        assert data.consumption_report is not None
+        assert (1, 1) in data.consumption_report and (2, 1) in data.consumption_report
         # baseline only: no rows yet (first report establishes the baseline)
         assert rec.calls == []
         lt_with = data.energy_consumed_ch_lifetime_kwh
         data2 = asyncio.run(coord._async_update_data())
-        assert data2.energy_buckets_p1 is None  # no fresh fetch -> no processing
+        assert data2.consumption_report is None  # no fresh fetch -> no processing
         assert calls["cons"] == 1
     # lifetime reconstruction is untouched by the publisher path
     assert lt_with == client.last_lifetime_energy[0]
     assert data.energy_consumed_total_lifetime_kwh == client.last_lifetime_energy[2]
+
+
+def test_placement_cross_check_against_independent_day_total():
+    """Spec: placement must be established from validated transitions AND an
+    independent report total. Live-verified 2026-12-30: the sum of the 12 p1
+    buckets whose ends fall into yesterday's local day equals the p3 last
+    entry (last completed local day) exactly for CH and DHW."""
+    pub, rec, store = _publisher(options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    base = [round(0.1 * i, 4) for i in range(24)]
+    poll = _utc(2026, 12, 22, 13, 20)
+    anchor = _utc(2026, 12, 22, 13, 0)
+    ends = he.bucket_ends(he.P1_BUCKET_COUNT, anchor)
+    yday = poll.astimezone(BERLIN).date() - timedelta(days=1)
+    ystart = datetime(yday.year, yday.month, yday.day, tzinfo=BERLIN).astimezone(timezone.utc)
+    p3_last = sum(v for v, e in zip(base, ends) if ystart < e <= ystart + timedelta(days=1))
+    # matching independent total -> anchor confirmed
+    _drive(pub, _p1(base, base, p3_ch=[1.0] * 10 + [p3_last], p3_dhw=[1.0] * 10 + [p3_last]), poll)
+    assert pub._state[he.KIND_CH].anchor_confirmed
+    assert rec.calls == []
+    # mismatching independent total -> placement not established -> no confirm
+    pub2, rec2, _ = _publisher(options={"estimated_hourly": True})
+    asyncio.run(pub2.async_setup())
+    _drive(pub2, _p1(base, base, p3_ch=[1.0] * 10 + [p3_last + 5.0], p3_dhw=[1.0] * 10 + [p3_last + 5.0]), poll)
+    st = pub2._state[he.KIND_CH]
+    assert not st.anchor_confirmed and st.anchor is None
+    assert any("cross-check" in w for w in pub2.last_warnings)
+    assert rec2.calls == []
+
+
+def test_transient_readback_failure_does_not_permanently_block():
+    """A failed read-back is 'unknown', never a disagreement: it must not
+    persist a block (the Recorder may simply not be ready at startup)."""
+
+    class FlakyReader:
+        def __init__(self):
+            self.calls = 0
+
+        async def __call__(self, sid, n):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("recorder not ready (simulated)")
+            return []
+
+    rec = _FakeRecorder()
+    pub = EstimatedHourlyPublisher(
+        None, _entry_opts({"estimated_hourly": True}),
+        writer=rec.write, reader=FlakyReader(), store=_FakeStore(), tz=BERLIN,
+    )
+    asyncio.run(pub.async_setup())  # first read fails -> deferred, not blocked
+    assert pub._state[he.KIND_CH].blocked is None
+    assert any("read-back failed" in w for w in pub.last_warnings)
+    # subsequent polls confirm the baseline normally
+    base = [round(0.1 * i, 4) for i in range(24)]
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 13, 20))
+    assert pub._state[he.KIND_CH].anchor_confirmed
+    assert pub._state[he.KIND_CH].blocked is None
+
+
+def test_startup_metadata_source_mismatch_blocks():
+    """Restart reads the new-series metadata too: a series owned by another
+    source is a disagreement -> fail closed."""
+    rec = _FakeRecorder()
+    pub, _, store = _publisher(recorder=rec, options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    _baseline_then_one_bucket(pub, rec)
+    saved = store.saved
+
+    async def meta_other(sid):
+        return {"source": "other_integration"}
+
+    pub2 = EstimatedHourlyPublisher(
+        None, _entry_opts({"estimated_hourly": True}),
+        writer=rec.write, reader=rec.read, meta_reader=meta_other,
+        store=_FakeStore(data=saved), tz=BERLIN,
+    )
+    asyncio.run(pub2.async_setup())
+    assert pub2._state[he.KIND_CH].blocked is not None
+    assert any("blocked" in w for w in pub2.last_warnings)

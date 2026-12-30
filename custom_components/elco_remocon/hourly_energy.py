@@ -53,10 +53,11 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from math import isfinite
+from math import fsum, isfinite
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
+from .api import CONSUMPTION_KIND_CH, CONSUMPTION_KIND_DHW
 from .const import DOMAIN
 
 # p=1 window: 24 consecutive 2 h buckets (last 48 h), no API timestamps.
@@ -72,8 +73,13 @@ ANCHOR_MARGIN = timedelta(minutes=15)
 KIND_CH = "ch"
 KIND_DHW = "dhw"
 KINDS = (KIND_CH, KIND_DHW)
-# consSequencesApi8 "k" values for the kinds we publish (p=1 only).
-API_KIND = {KIND_CH: 1, KIND_DHW: 2}
+# consSequencesApi8 "k" values for the kinds we publish (same constants as
+# the consumption report parser in api.py).
+API_KIND = {KIND_CH: CONSUMPTION_KIND_CH, KIND_DHW: CONSUMPTION_KIND_DHW}
+# Tolerance for the independent day-total cross-check: catches whole-bucket
+# misplacement (>= one bucket of energy) while ignoring float summation-order
+# rounding (live probe 2026-12-30 matched exactly for CH and DHW).
+CROSS_CHECK_TOLERANCE = 1e-9
 
 
 def _slug(text: str) -> str:
@@ -282,11 +288,33 @@ def _norm_start(v: Any) -> datetime:
     return v.astimezone(timezone.utc)
 
 
+def _placement_cross_check(
+    values: list[float], newest_end: datetime, poll: datetime, tz: ZoneInfo, p3_last: float
+) -> bool:
+    """Independent report-total check of the bucket placement.
+
+    Live-verified on the Aerotop MONO (probe 2026-12-30 14:03 UTC): with the
+    completed local-even-hour placement, the sum of the 12 p1 buckets whose
+    ends fall into YESTERDAY's local day equals the report's p3 last entry
+    (the last completed local day) exactly, for both CH and DHW. A placement
+    shifted by one bucket does not match. Returns False when the placement
+    cannot be confirmed by this independent total.
+    """
+    local = poll.astimezone(tz)
+    yday = local.date() - timedelta(days=1)
+    ystart = datetime(yday.year, yday.month, yday.day, tzinfo=tz).astimezone(timezone.utc)
+    yend = ystart + timedelta(days=1)
+    ends = bucket_ends(len(values), newest_end)
+    yesterday_sum = fsum(v for v, e in zip(values, ends) if ystart < e <= yend)
+    return abs(yesterday_sum - float(p3_last)) <= CROSS_CHECK_TOLERANCE
+
+
 def compute_update(
     state: KindState,
     values: list[float],
     poll: datetime,
     tz: ZoneInfo,
+    p3_last: Optional[float] = None,
 ) -> UpdateResult:
     """Process one validated p1 snapshot for one kind.
 
@@ -312,11 +340,18 @@ def compute_update(
 
     if state.snapshot is None or state.anchor is None or not state.anchor_confirmed:
         # Baseline: store the raw snapshot; establish a zero-based anchor only
-        # once the boundary is margin-confirmed. Zero rows are emitted: the
-        # new series starts at sum=0 with the first bucket accepted AFTER the
-        # baseline (no historical backfill).
+        # once the boundary is margin-confirmed AND (when the report carries a
+        # p3 day list) the placement is confirmed against the independent
+        # day total. Zero rows are emitted: the new series starts at sum=0
+        # with the first bucket accepted AFTER the baseline (no backfill).
         state.snapshot = clean
         if poll >= e0 + ANCHOR_MARGIN:
+            if p3_last is not None and not _placement_cross_check(clean, e0, poll, tz, p3_last):
+                return UpdateResult(
+                    warning="placement cross-check failed against independent day total; "
+                            "anchor not confirmed",
+                    changed=True,
+                )
             state.anchor = e0
             state.anchor_confirmed = True
             state.cursor = e0
@@ -391,22 +426,6 @@ def commit_prepared(state: KindState) -> None:
     state.prepared = None
 
 
-def _stored_tail_matches_prepared(
-    state: KindState, stored_rows: list[dict[str, Any]]
-) -> bool:
-    prep = state.prepared
-    if prep is None:
-        return False
-    prep_rows = prep["rows"]
-    if not prep_rows:
-        return True
-    if len(stored_rows) < len(prep_rows):
-        return False
-    return all(
-        _rows_equal(p, s) for p, s in zip(prep_rows, stored_rows[-len(prep_rows):])
-    )
-
-
 def _recorder_at_cursor(
     state: KindState, stored_rows: list[dict[str, Any]]
 ) -> bool:
@@ -426,17 +445,21 @@ def _recorder_at_cursor(
 
 
 def reconcile_prepared(
-    state: KindState, stored_rows: list[dict[str, Any]]
+    state: KindState, stored_rows: Optional[list[dict[str, Any]]]
 ) -> str:
     """Reconcile a prepared-but-uncommitted transition against Recorder rows.
 
-    Returns "committed" (Recorder already holds the prepared rows -> commit),
-    "retry" (Recorder is at the committed cursor -> caller may rewrite the
-    prepared rows once), "blocked" (disagreement -> fail closed) or "noop".
+    `stored_rows` is None when the read-back itself failed (transient) —
+    that is "unknown", never a disagreement. Returns "committed" (Recorder
+    already holds the prepared rows -> commit), "retry" (Recorder is at the
+    committed cursor -> caller may rewrite the prepared rows once), "blocked"
+    (disagreement -> fail closed), "unknown" (read-back failed) or "noop".
     """
     if state.prepared is None:
         return "noop"
-    if _stored_tail_matches_prepared(state, stored_rows):
+    if stored_rows is None:
+        return "unknown"
+    if verify_readback(state.prepared["rows"], stored_rows):
         commit_prepared(state)
         return "committed"
     if _recorder_at_cursor(state, stored_rows):
@@ -446,20 +469,29 @@ def reconcile_prepared(
 
 
 def reconcile_startup(
-    state: KindState, stored_rows: list[dict[str, Any]]
+    state: KindState,
+    stored_rows: Optional[list[dict[str, Any]]],
+    metadata: Optional[dict[str, Any]] = None,
 ) -> str:
     """Reconcile durable state with the Recorder series after reload/restart.
 
-    A continuing series keeps its cumulative sum (never reset to zero); it
-    is never anchored to legacy lifetime values. Returns "ok" or "blocked".
+    Reads both the new-series metadata and rows. A continuing series keeps
+    its cumulative sum (never reset to zero); it is never anchored to legacy
+    lifetime values. Returns "ok", "retry", "blocked" or "unknown" (read-back
+    failed; the caller must not persist a block on a transient failure).
     """
+    if stored_rows is None:
+        return "unknown"  # read-back failed; never a disagreement
     if state.prepared is not None:
         action = reconcile_prepared(state, stored_rows)
         if action == "retry":
             return "retry"  # caller rewrites the prepared rows once
-        return "ok" if action == "committed" else "blocked"
+        return "ok" if action == "committed" else ("unknown" if action == "unknown" else "blocked")
     if state.cursor is not None:
         # Durable state has committed rows: the Recorder must agree.
+        if metadata is not None and metadata.get("source") != DOMAIN:
+            state.blocked = "Recorder metadata source mismatch for new series"
+            return "blocked"
         if _recorder_at_cursor(state, stored_rows):
             return "ok"
         if not stored_rows:
@@ -467,10 +499,10 @@ def reconcile_startup(
             return "blocked"
         state.blocked = "Recorder state disagrees with durable committed cursor"
         return "blocked"
-    # Fresh durable state: the Recorder must be empty too, otherwise the two
-    # disagree and placement/accounting is ambiguous.
-    if stored_rows:
-        state.blocked = "Recorder has rows but durable state is fresh"
+    # Fresh durable state: the Recorder must not already have the series,
+    # otherwise the two disagree and placement/accounting is ambiguous.
+    if metadata is not None or stored_rows:
+        state.blocked = "Recorder has a series but durable state is fresh"
         return "blocked"
     return "ok"
 
