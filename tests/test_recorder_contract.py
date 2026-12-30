@@ -42,7 +42,7 @@ from custom_components.elco_remocon.estimated_hourly_publisher import (  # noqa:
     make_default_writer,
 )
 
-GW = "0C8B950B67D8"  # raw gateway-style ID (uppercase): must be slugified
+GW = "AABBCCDDEEFF"  # synthetic uppercase gateway-style ID: must be slugified
 SID = he.statistic_id(GW, he.KIND_CH)
 NAME = he.statistic_name(GW, he.KIND_CH)
 
