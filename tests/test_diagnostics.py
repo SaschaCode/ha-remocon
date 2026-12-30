@@ -28,6 +28,7 @@ from custom_components.elco_remocon.config_flow import (
     ElcoRemoconOptionsFlow,
 )
 from custom_components.elco_remocon.const import (
+    CONF_ESTIMATED_HOURLY,
     CONF_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     MAX_SCAN_INTERVAL,
@@ -601,6 +602,11 @@ def test_options_flow_shows_form_with_default():
     result = asyncio.run(flow.async_step_init())
     assert result["type"] == "form"
     assert result["step_id"] == "init"
+    # The estimated-hourly opt-in is part of the form and defaults to OFF for
+    # existing entries that do not have the option yet.
+    schema = result["data_schema"]
+    assert CONF_ESTIMATED_HOURLY in schema
+    assert CONF_SCAN_INTERVAL in schema
 
 
 def test_options_flow_accepts_valid_interval():
@@ -609,6 +615,38 @@ def test_options_flow_accepts_valid_interval():
     result = asyncio.run(flow.async_step_init({CONF_SCAN_INTERVAL: 60}))
     assert result["type"] == "create_entry"
     assert result["data"] == {CONF_SCAN_INTERVAL: 60}
+
+
+def test_options_flow_estimated_hourly_defaults_off_and_is_per_entry():
+    """Ticket 01: the option defaults to off; existing entries without the
+    option key keep their behavior; each entry can opt in independently."""
+    from custom_components.elco_remocon.estimated_hourly_publisher import (
+        estimated_hourly_enabled,
+    )
+
+    legacy = _entry()  # no options at all
+    assert estimated_hourly_enabled(legacy) is False
+    off = _entry(options={CONF_ESTIMATED_HOURLY: False})
+    assert estimated_hourly_enabled(off) is False
+    on = _entry(options={CONF_ESTIMATED_HOURLY: True})
+    assert estimated_hourly_enabled(on) is True
+    other = _entry(options={CONF_SCAN_INTERVAL: 60})  # other options only
+    assert estimated_hourly_enabled(other) is False
+
+    # The form offers the current value as default (False for legacy entries).
+    flow = ElcoRemoconOptionsFlow()
+    flow.config_entry = legacy
+    result = asyncio.run(flow.async_step_init())
+    assert CONF_ESTIMATED_HOURLY in result["data_schema"]
+    # Submitting the opt-in stores it per entry.
+    flow2 = ElcoRemoconOptionsFlow()
+    flow2.config_entry = legacy
+    result2 = asyncio.run(
+        flow2.async_step_init({CONF_SCAN_INTERVAL: 120, CONF_ESTIMATED_HOURLY: True})
+    )
+    assert result2["type"] == "create_entry"
+    assert result2["data"][CONF_ESTIMATED_HOURLY] is True
+    assert estimated_hourly_enabled(_entry(options=result2["data"])) is True
 
 
 def test_options_flow_range_constants():
@@ -1736,3 +1774,670 @@ def test_set_persisted_lifetime_legacy_p3_key_stripped_to_p3_days():
     assert client.lifetime_rollover["ch"]["p4"] == [9.0]
     assert client.lifetime_rollover["ch"]["base"] == 5.0
     assert client.lifetime_rollover["dhw"]["p3_days"] == [7.0, 8.0]
+
+
+
+# ---------------------------------------------------------------------------
+# EM20 Estimated Hourly Energy (hourly_energy.py + estimated_hourly_publisher.py)
+#
+# Primary seam (per spec): drive successive raw p=1 consumption reports through
+# the publisher with a fake durable Store and a fake Recorder writer/reader and
+# assert the externally visible publication requests (statistic IDs, UTC
+# starts, interval states, cumulative sums) plus the durable prepared/committed
+# outcomes. All offline. The thin real-Recorder contract seam lives in
+# tests/test_recorder_contract.py and is NOT covered by these stubs.
+# ---------------------------------------------------------------------------
+from datetime import timedelta, timezone  # noqa: E402
+from decimal import Decimal  # noqa: E402
+from zoneinfo import ZoneInfo  # noqa: E402
+
+from custom_components.elco_remocon import hourly_energy as he  # noqa: E402
+from custom_components.elco_remocon.estimated_hourly_publisher import (  # noqa: E402
+    EstimatedHourlyPublisher,
+    estimated_hourly_enabled,
+)
+
+BERLIN = ZoneInfo("Europe/Berlin")
+
+
+def _utc(y, m, d, hh, mm=0, ss=0):
+    return datetime(y, m, d, hh, mm, ss, tzinfo=timezone.utc)
+
+
+class _FakeRecorder:
+    """Recorder seam double: captures writes, serves read-back tails."""
+
+    def __init__(self, fail_write=False, fail_read=False):
+        self.calls = []  # (statistic_id, name, rows)
+        self.rows = {}   # statistic_id -> list of rows, oldest first
+        self.fail_write = fail_write
+        self.fail_read = fail_read
+
+    def write(self, statistic_id, name, rows):
+        if self.fail_write:
+            raise RuntimeError("recorder write failed (simulated)")
+        self.calls.append((statistic_id, name, [dict(r) for r in rows]))
+        self.rows.setdefault(statistic_id, []).extend(dict(r) for r in rows)
+
+    async def read(self, statistic_id, n):
+        if self.fail_read:
+            raise RuntimeError("recorder read failed (simulated)")
+        return list(self.rows.get(statistic_id, [])[-n:])
+
+
+def _entry_opts(options=None):
+    return SimpleNamespace(entry_id="entry1", options=options or {}, data={"gateway_id": "GW123"})
+
+
+def _publisher(recorder=None, store=None, options=None):
+    recorder = recorder if recorder is not None else _FakeRecorder()
+    if store is None:
+        store = _FakeStore()
+    pub = EstimatedHourlyPublisher(
+        None, _entry_opts(options),
+        writer=recorder.write, reader=recorder.read, store=store, tz=BERLIN,
+    )
+    return pub, recorder, store
+
+
+def _p1(ch_vals, dhw_vals):
+    return {he.API_KIND[he.KIND_CH]: list(ch_vals), he.API_KIND[he.KIND_DHW]: list(dhw_vals)}
+
+
+def _sid(kind):
+    return he.statistic_id("GW123", kind)
+
+
+def _drive(pub, report, poll):
+    asyncio.run(pub.async_process_report(report, poll))
+
+
+def _zeros():
+    return [0.0] * he.P1_BUCKET_COUNT
+
+
+# -- timing model (reconciled: completed local-even-hour buckets) ------------
+
+
+def test_anchor_is_latest_local_even_hour_cet_and_cest():
+    # winter CET (UTC+1): local even hours are odd UTC hours
+    assert he.local_even_hour_at_or_before(_utc(2026, 12, 22, 13, 20), BERLIN) == _utc(2026, 12, 22, 13, 0)
+    assert he.local_even_hour_at_or_before(_utc(2026, 12, 22, 12, 47), BERLIN) == _utc(2026, 12, 22, 11, 0)
+    # summer CEST (UTC+2): local even hours are even UTC hours
+    assert he.local_even_hour_at_or_before(_utc(2026, 7, 15, 12, 47), BERLIN) == _utc(2026, 7, 15, 12, 0)
+    anchor = he.local_even_hour_at_or_before(_utc(2026, 12, 22, 13, 20), BERLIN)
+    assert anchor.astimezone(BERLIN).hour % 2 == 0
+    assert anchor.hour % 2 == 1  # CET winter
+
+
+def test_bucket_ends_are_uniform_2h_oldest_first():
+    ends = he.bucket_ends(4, _utc(2026, 12, 22, 13, 0))
+    assert ends == [_utc(2026, 12, 22, 7, 0), _utc(2026, 12, 22, 9, 0),
+                    _utc(2026, 12, 22, 11, 0), _utc(2026, 12, 22, 13, 0)]
+
+
+def test_baseline_within_margin_waits_for_confirmation():
+    """The wall-clock anchor is only accepted once ANCHOR_MARGIN (15 min)
+    passed since the local even boundary (publication latency bound)."""
+    st = he.KindState()
+    # 13:11 UTC = 14:11 local: E0 = 13:00 UTC but margin not passed yet
+    res = he.compute_update(st, _zeros(), _utc(2026, 12, 22, 13, 11), BERLIN)
+    assert res.rows == []
+    assert st.anchor is None and not st.anchor_confirmed
+    assert res.warning and "anchor confirmation" in res.warning
+    # 13:20 UTC: margin passed, unchanged array -> anchor confirmed, baseline
+    res2 = he.compute_update(st, _zeros(), _utc(2026, 12, 22, 13, 20), BERLIN)
+    assert res2.rows == []
+    assert st.anchor == _utc(2026, 12, 22, 13, 0)
+    assert st.anchor_confirmed
+    assert st.cursor == st.anchor  # zero rows emitted: baseline cursor = anchor
+    assert st.sum == Decimal("0")
+
+
+# -- ticket 01: opt-in baseline, fail-closed validation -----------------------
+
+
+def test_baseline_creates_durable_zero_state_and_no_recorder_writes():
+    pub, rec, store = _publisher(options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    assert rec.calls == []
+    report = _p1(_zeros(), _zeros())
+    _drive(pub, report, _utc(2026, 12, 22, 13, 20))  # margin-confirmed baseline
+    assert rec.calls == []  # zero published rows
+    saved = store.saved
+    assert saved["version"] == 1
+    for kind in he.KINDS:
+        k = saved["kinds"][kind]
+        assert k["anchor"] == "2026-12-22T13:00:00+00:00"
+        assert k["anchor_confirmed"] is True
+        assert k["cursor"] == k["anchor"]
+        assert k["sum"] == "0"
+        assert k["prepared"] is None
+
+
+def test_unchanged_polls_are_never_redated_and_emit_nothing():
+    pub, rec, store = _publisher(options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    base = _zeros()
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 13, 20))
+    # wall clock advances past the next boundary, report unchanged
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 15, 20))
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 17, 59))
+    st = pub._state[he.KIND_CH]
+    assert st.anchor == _utc(2026, 12, 22, 13, 0)  # NOT re-dated to 15:00/17:00
+    assert st.cursor == _utc(2026, 12, 22, 13, 0)
+    assert rec.calls == []
+
+
+def test_malformed_and_invalid_reports_leave_committed_state_unchanged():
+    pub, rec, store = _publisher(options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    base = [round(0.1 * i, 4) for i in range(24)]
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 13, 20))
+    before = pub._state[he.KIND_CH].to_dict()
+    bad_reports = [
+        _p1(base[:23], base),                       # wrong length
+        _p1(["x"] + base[1:], base),                # non-numeric
+        _p1([float("nan")] + base[1:], base),       # NaN
+        _p1([float("inf")] + base[1:], base),       # inf
+        _p1([-0.5] + base[1:], base),               # negative
+        {he.API_KIND[he.KIND_CH]: base},             # DHW sequence missing
+        {he.API_KIND[he.KIND_CH]: None, he.API_KIND[he.KIND_DHW]: base},  # not a list
+    ]
+    for bad in bad_reports:
+        _drive(pub, bad, _utc(2026, 12, 22, 15, 20))
+    assert pub._state[he.KIND_CH].to_dict() == before
+    assert rec.calls == []
+    assert any("p1" in w or "missing" in w for w in pub.last_warnings)
+    # the DHW kind warned about the missing sequence too
+    assert any("dhw" in w for w in pub.last_warnings)
+
+
+def test_ambiguous_and_incompatible_alignment_keeps_last_committed_state():
+    pub, rec, store = _publisher(options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    base = [round(0.1 * i, 4) for i in range(24)]
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 13, 20))
+    before = pub._state[he.KIND_CH].to_dict()
+    # all-zero window shifted: every shift matches -> ambiguous
+    zeros = _zeros()
+    _drive(pub, _p1(zeros, zeros), _utc(2026, 12, 22, 15, 20))  # incompatible vs base
+    assert pub._state[he.KIND_CH].to_dict() == before
+    assert any("incompatible" in w for w in pub.last_warnings)
+    # ambiguous: repeated values match several shifts -> refused
+    st = he.KindState(snapshot=[1.0] * 24, anchor=_utc(2026, 12, 22, 13, 0),
+                      anchor_confirmed=True, cursor=_utc(2026, 12, 22, 13, 0))
+    res = he.compute_update(st, [1.0] * 23 + [2.0], _utc(2026, 12, 22, 15, 20), BERLIN)
+    assert res.rows == [] and "ambiguous" in (res.warning or "")
+    assert rec.calls == []
+
+
+def test_retention_gap_beyond_window_is_refused_not_guessed():
+    pub, rec, store = _publisher(options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    base = [round(0.1 * i, 4) for i in range(24)]
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 13, 20))
+    before = pub._state[he.KIND_CH].to_dict()
+    # poll 4 days later: the 48 h window cannot overlap -> incompatible
+    later = [round(1.0 + 0.01 * i, 4) for i in range(24)]
+    _drive(pub, _p1(later, later), _utc(2026, 12, 26, 13, 20))
+    assert pub._state[he.KIND_CH].to_dict() == before
+    assert any("incompatible" in w for w in pub.last_warnings)
+    assert rec.calls == []
+
+
+def test_default_off_gate_creates_no_publisher_writes():
+    """Ticket 01: default off -> no Recorder writes, no extra polling."""
+    assert estimated_hourly_enabled(_entry_opts()) is False
+    assert estimated_hourly_enabled(_entry_opts({"scan_interval": 60})) is False
+    # coordinator with no publisher attached: a fresh metering fetch must not
+    # produce any publication (there is no publisher to call).
+    import custom_components.elco_remocon.coordinator as coord_mod
+
+    class FakeHass:
+        async def async_add_executor_job(self, fn, *args):
+            return fn(*args)
+
+    client = make_client()
+    client._flat_api = True
+    calls = {"cons": 0}
+
+    def fake_request(method, path, **kwargs):
+        if "consSequencesApi8" in path:
+            calls["cons"] += 1
+            return load_fixture()["consumption"]
+        if "menuItems=" in path:
+            return []
+        if "dataItems" in path:
+            return {"items": []}
+        return _flat_response(flat_items_from_fixture())
+
+    coord = coord_mod.ElcoRemoconCoordinator.__new__(coord_mod.ElcoRemoconCoordinator)
+    coord.client = client
+    coord._poll_count = 0
+    coord._lifetime_store = _FakeStore()
+    coord._stored_lifetime = None
+    coord.hass = FakeHass()
+    assert getattr(coord, "estimated_hourly_publisher", None) is None
+    with patch.object(client, "_request", side_effect=fake_request):
+        data = asyncio.run(coord._async_update_data())
+        assert data.energy_buckets_p1 is not None  # raw buckets exposed
+        assert calls["cons"] == 1
+        data2 = asyncio.run(coord._async_update_data())  # within metering interval
+        assert data2.energy_buckets_p1 is None  # carried over: no fresh report
+        assert calls["cons"] == 1  # no extra polling
+
+
+# -- ticket 02: conserved CH/DHW publication through the Recorder seam -------
+
+
+def _baseline_then_one_bucket(pub, rec, v_ch=5.73, v_dhw=2.5,
+                              base_poll=_utc(2026, 12, 22, 13, 20),
+                              next_poll=_utc(2026, 12, 22, 15, 20)):
+    """Baseline with a known 24-bucket window, then one window transition
+    (oldest dropped, one new bucket appended). Returns (base, shifted)."""
+    base = [round(0.1 * i, 4) for i in range(24)]
+    _drive(pub, _p1(base, base), base_poll)
+    shifted_ch = base[1:] + [v_ch]
+    shifted_dhw = base[1:] + [v_dhw]
+    _drive(pub, _p1(shifted_ch, shifted_dhw), next_poll)
+    return base, (shifted_ch, shifted_dhw)
+
+
+def test_one_bucket_publishes_two_conserved_rows_per_kind():
+    pub, rec, store = _publisher(options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    _baseline_then_one_bucket(pub, rec, v_ch=5.73, v_dhw=2.5)
+    # exactly two statistic IDs per gateway: CH and DHW, no total
+    assert sorted(rec.rows) == sorted([_sid(he.KIND_CH), _sid(he.KIND_DHW)])
+    for kind, v in ((he.KIND_CH, 5.73), (he.KIND_DHW, 2.5)):
+        sid = _sid(kind)
+        call = next(c for c in rec.calls if c[0] == sid)
+        assert "estimated" in call[1]  # labelled as estimate
+        rows = rec.rows[sid]
+        assert len(rows) == 2
+        # bucket [13:00, 15:00) UTC -> hourly rows at 13:00 and 14:00 UTC
+        assert rows[0]["start"] == _utc(2026, 12, 22, 13, 0)
+        assert rows[1]["start"] == _utc(2026, 12, 22, 14, 0)
+        assert rows[0]["state"] == v / 2 == rows[1]["state"]
+        assert rows[0]["state"] + rows[1]["state"] == v  # exact conservation
+        # cumulative sum includes each row in order, starts from zero
+        assert rows[0]["sum"] == v / 2
+        assert rows[1]["sum"] == v
+        # state is interval consumption, never the cumulative total
+        assert rows[1]["state"] == v / 2 and rows[1]["sum"] == v
+        assert rows[1]["state"] != rows[1]["sum"]
+    # durable committed state advanced only after verified write/read-back
+    saved = store.saved
+    for kind in he.KINDS:
+        k = saved["kinds"][kind]
+        assert k["cursor"] == "2026-12-22T15:00:00+00:00"
+        assert k["prepared"] is None
+    assert float(saved["kinds"][he.KIND_CH]["sum"]) == 5.73
+
+
+def test_two_successive_boundaries_emit_each_bucket_exactly_once():
+    pub, rec, store = _publisher(options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    base = [round(0.1 * i, 4) for i in range(24)]
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 13, 20))
+    vals = [5.73, 0.0, 2.5]
+    arr = list(base)
+    for i, v in enumerate(vals):
+        arr = arr[1:] + [v]
+        _drive(pub, _p1(arr, arr), _utc(2026, 12, 22, 15 + 2 * i, 20))
+    rows = rec.rows[_sid(he.KIND_CH)]
+    assert len(rows) == 6  # 3 buckets x 2 hours
+    starts = [r["start"] for r in rows]
+    assert len(set(starts)) == len(starts)  # unique
+    assert all(b - a == timedelta(hours=1) for a, b in zip(starts, starts[1:]))
+    # per-bucket conservation and cumulative sums
+    for i, v in enumerate(vals):
+        r1, r2 = rows[2 * i], rows[2 * i + 1]
+        assert r1["state"] + r2["state"] == v
+    assert rows[-1]["sum"] == sum(vals)
+    st = pub._state[he.KIND_CH]
+    assert st.cursor == _utc(2026, 12, 22, 19, 0)
+    assert float(st.sum) == sum(vals)
+
+
+def test_midnight_rollover_creates_no_gap_peak_or_duplicate():
+    pub, rec, store = _publisher(options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    base = [round(0.1 * i, 4) for i in range(24)]
+    # baseline just before local midnight: 2026-12-22 22:20 UTC = 23:20 local
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 22, 20))
+    arr = list(base)
+    # transitions crossing local midnight (23:00 UTC = 00:00 local)
+    for i, v in enumerate((1.1, 0.7, 2.2)):
+        arr = arr[1:] + [v]
+        _drive(pub, _p1(arr, arr), _utc(2026, 12, 23, 1 + 2 * i, 20))
+    rows = rec.rows[_sid(he.KIND_CH)]
+    starts = [r["start"] for r in rows]
+    assert len(set(starts)) == len(starts)
+    assert all(b - a == timedelta(hours=1) for a, b in zip(starts, starts[1:]))
+    assert min(starts) >= _utc(2026, 12, 22, 21, 0)  # bucket ending 23:00 UTC
+    assert max(starts) < _utc(2026, 12, 23, 6, 0)
+    assert all(r["state"] >= 0 for r in rows)
+    assert rows[-1]["sum"] == 1.1 + 0.7 + 2.2
+
+
+def test_write_failure_keeps_prepared_and_recovers_without_duplication():
+    rec = _FakeRecorder(fail_write=True)
+    pub, rec, store = _publisher(recorder=rec, options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    base = [round(0.1 * i, 4) for i in range(24)]
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 13, 20))
+    arr = base[1:] + [5.73]
+    _drive(pub, _p1(arr, arr), _utc(2026, 12, 22, 15, 20))  # write fails
+    st = pub._state[he.KIND_CH]
+    assert st.prepared is not None          # prepared kept
+    assert st.cursor == _utc(2026, 12, 22, 13, 0)  # NOT advanced
+    assert rec.rows == {}                   # nothing stored
+    # next poll, unchanged report, writer healthy again -> reconcile retries once
+    rec.fail_write = False
+    _drive(pub, _p1(arr, arr), _utc(2026, 12, 22, 15, 35))
+    rows = rec.rows[_sid(he.KIND_CH)]
+    assert len(rows) == 2                  # written exactly once
+    assert rows[-1]["sum"] == 5.73
+    st = pub._state[he.KIND_CH]
+    assert st.prepared is None and st.cursor == _utc(2026, 12, 22, 15, 0)
+    assert float(st.sum) == 5.73
+
+
+def test_readback_failure_recovers_by_committing_existing_rows():
+    rec = _FakeRecorder(fail_read=True)
+    pub, rec, store = _publisher(recorder=rec, options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    base = [round(0.1 * i, 4) for i in range(24)]
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 13, 20))
+    arr = base[1:] + [5.73]
+    # writer succeeds but read-back fails during the transition poll: the rows
+    # may or may not be stored; prepared must be kept either way.
+    rec.fail_write = False
+    _drive(pub, _p1(arr, arr), _utc(2026, 12, 22, 15, 20))
+    assert pub._state[he.KIND_CH].prepared is not None
+    assert pub._state[he.KIND_CH].cursor == _utc(2026, 12, 22, 13, 0)
+    # read-back healthy again: reconcile finds the rows already stored -> commit
+    # without rewriting (no duplicates).
+    rec.fail_read = False
+    _drive(pub, _p1(arr, arr), _utc(2026, 12, 22, 15, 35))
+    rows = rec.rows[_sid(he.KIND_CH)]
+    assert len(rows) == 2
+    assert pub._state[he.KIND_CH].prepared is None
+    assert pub._state[he.KIND_CH].cursor == _utc(2026, 12, 22, 15, 0)
+
+
+# -- ticket 03: rolling/calendar boundaries, simulation, DST ------------------
+
+
+def test_60_day_simulation_crossing_year_conserves_every_bucket():
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    rec = _FakeRecorder()
+    store = _FakeStore()
+    pub, _, _ = _publisher(recorder=rec, store=store, options={"estimated_hourly": True})
+    loop.run_until_complete(pub.async_setup())
+    start = _utc(2026, 12, 1, 13, 20)  # 60 days crosses into 2027 (month+year)
+    polls = int(60 * 24 * 60 / 30)
+    t = start
+
+    def bucket_value(end):
+        h = int(end.timestamp() // 3600)
+        return round(0.4 + (h % 97) * 0.013 + (h % 7) * 0.11, 4)
+
+    restart_at = polls // 2  # simulated reload/restart mid-simulation
+    for i in range(polls):
+        if i == restart_at:
+            # simulated full HA restart: fresh publisher over the same durable
+            # store + same Recorder
+            store = _FakeStore(data=store.saved)
+            pub, _, _ = _publisher(recorder=rec, store=store, options={"estimated_hourly": True})
+            loop.run_until_complete(pub.async_setup())
+        e0 = he.local_even_hour_at_or_before(t, BERLIN)
+        ends = he.bucket_ends(he.P1_BUCKET_COUNT, e0)
+        report = _p1([bucket_value(e) for e in ends], [bucket_value(e) + 0.05 for e in ends])
+        loop.run_until_complete(pub.async_process_report(report, t))
+        t = t + timedelta(minutes=30)
+    loop.close()
+
+    for kind in he.KINDS:
+        rows = rec.rows[_sid(kind)]
+        assert rows, "rows were emitted"
+        starts = [r["start"] for r in rows]
+        assert len(set(starts)) == len(starts), "no duplicate hourly starts"
+        assert all(b - a == timedelta(hours=1) for a, b in zip(starts, starts[1:])), "contiguous"
+        assert all(r["state"] >= 0 for r in rows), "no negative values"
+        # per-bucket exact conservation: each emitted pair of rows belongs to
+        # one 2 h bucket ending at second-row start + 1 h, and the two row
+        # states sum back to the bucket value EXACTLY (v/2 is exact).
+        offset = 0.0 if kind == he.KIND_CH else 0.05
+        for i in range(0, len(rows), 2):
+            end = rows[i + 1]["start"] + timedelta(hours=1)
+            v = round(0.4 + (int(end.timestamp() // 3600) % 97) * 0.013
+                      + (int(end.timestamp() // 3600) % 7) * 0.11, 4) + offset
+            assert rows[i]["state"] == v / 2 == rows[i + 1]["state"]
+            assert rows[i]["state"] + rows[i + 1]["state"] == v
+        # cumulative sum is monotonic and equals the sum of all row states
+        sums = [r["sum"] for r in rows]
+        assert all(b >= a for a, b in zip(sums, sums[1:]))
+        assert abs(sums[-1] - sum(r["state"] for r in rows)) < 1e-6
+    # the series continued across the restart (sum not reset to zero)
+    st = pub._state[he.KIND_CH]
+    assert st.sum > Decimal("0")
+    assert st.cursor is not None and st.prepared is None and st.blocked is None
+    # accepted buckets == emitted buckets: cursor advanced to the last boundary
+    e0_last = he.local_even_hour_at_or_before(t - timedelta(minutes=30), BERLIN)
+    assert st.cursor == e0_last
+
+
+def _drive_dst_window(start_utc, hours=20):
+    """Drive a deterministic simulation across a DST transition; returns
+    (publisher, recorder). Bucket ends are uniform 2 h absolute; the anchor
+    is snapped to local even hours, so around a DST change the two can diverge
+    — the future-dating guard must then fail closed instead of mis-dating."""
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    rec = _FakeRecorder()
+    pub, _, _ = _publisher(recorder=rec, options={"estimated_hourly": True})
+    loop.run_until_complete(pub.async_setup())
+    t = start_utc
+    for _ in range(int(hours * 2)):
+        e0 = he.local_even_hour_at_or_before(t, BERLIN)
+        ends = he.bucket_ends(he.P1_BUCKET_COUNT, e0)
+        vals = [round(0.5 + (int(e.timestamp() // 7200) % 5) * 0.3, 4) for e in ends]
+        loop.run_until_complete(pub.async_process_report(_p1(vals, vals), t))
+        t = t + timedelta(minutes=30)
+    loop.close()
+    return pub, rec
+
+
+def test_dst_spring_forward_and_fall_back_never_mis_date_rows():
+    """DST gap (2026-03-29) and fold (2026-10-25): local even-hour placement is
+    unverified, so the expected behavior is fail-closed: either the rows stay
+    unique/contiguous in UTC, or publication blocks with a redacted diagnostic
+    when the window advance contradicts the wall clock. Never mis-dated rows."""
+    for start in (_utc(2026, 3, 28, 20, 20), _utc(2026, 10, 24, 20, 20)):
+        pub, rec = _drive_dst_window(start)
+        st = pub._state[he.KIND_CH]
+        rows = rec.rows.get(_sid(he.KIND_CH), [])
+        starts = [r["start"] for r in rows]
+        assert len(set(starts)) == len(starts), "unique UTC row starts"
+        assert all(r["state"] >= 0 for r in rows)
+        if st.blocked:
+            # fail-closed: diagnostic emitted, no rows beyond the block
+            assert any("stopped" in w or "blocked" in w for w in pub.last_warnings)
+        else:
+            assert all(b - a == timedelta(hours=1) for a, b in zip(starts, starts[1:]))
+
+
+# -- ticket 04: reload / restart recovery -------------------------------------
+
+
+def test_state_round_trip_and_reload_continues_series():
+    pub, rec, store = _publisher(options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    _baseline_then_one_bucket(pub, rec, v_ch=5.73, v_dhw=2.5)
+    saved = store.saved
+    # state serialization round-trips
+    restored = he.states_from_dict(he.states_to_dict(pub._state))
+    assert restored[he.KIND_CH].to_dict() == pub._state[he.KIND_CH].to_dict()
+    # simulated config-entry reload / HA restart: new publisher, same store
+    # data, same Recorder
+    store2 = _FakeStore(data=saved)
+    pub2, rec2, store2 = _publisher(recorder=rec, store=store2, options={"estimated_hourly": True})
+    asyncio.run(pub2.async_setup())
+    st = pub2._state[he.KIND_CH]
+    assert st.blocked is None
+    assert float(st.sum) == 5.73  # continuing series NOT reset to zero
+    assert st.cursor == _utc(2026, 12, 22, 15, 0)
+    # next transition continues on top
+    base = [round(0.1 * i, 4) for i in range(24)]
+    arr = base[1:] + [5.73]
+    arr2 = arr[1:] + [1.25]
+    _drive(pub2, _p1(arr2, arr2), _utc(2026, 12, 22, 17, 20))
+    rows = rec.rows[_sid(he.KIND_CH)]
+    assert len(rows) == 4  # previous 2 + new 2, no duplicates
+    assert rows[-1]["sum"] == 5.73 + 1.25
+    assert float(pub2._state[he.KIND_CH].sum) == 5.73 + 1.25
+
+
+def test_prepared_uncommitted_recovers_conservatively_after_restart():
+    # crash AFTER the durable prepare but BEFORE the Recorder write commit:
+    # recorder is still at the committed cursor -> retry writes once.
+    rec = _FakeRecorder(fail_write=True)
+    pub, _, store = _publisher(recorder=rec, options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    base = [round(0.1 * i, 4) for i in range(24)]
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 13, 20))
+    arr = base[1:] + [5.73]
+    _drive(pub, _p1(arr, arr), _utc(2026, 12, 22, 15, 20))  # prepare saved, write fails
+    assert pub._state[he.KIND_CH].prepared is not None
+    saved = store.saved
+    # restart with healthy recorder: startup reconcile -> retry -> commit
+    rec.fail_write = False
+    pub2, _, _ = _publisher(recorder=rec, store=_FakeStore(data=saved), options={"estimated_hourly": True})
+    asyncio.run(pub2.async_setup())
+    st = pub2._state[he.KIND_CH]
+    assert st.blocked is None and st.prepared is None
+    assert st.cursor == _utc(2026, 12, 22, 15, 0) and float(st.sum) == 5.73
+    assert len(rec.rows[_sid(he.KIND_CH)]) == 2  # exactly once
+
+
+def test_prepared_rows_already_in_recorder_commit_without_duplicate():
+    # crash AFTER the Recorder write but BEFORE the durable commit save:
+    # capture the prepared state (read-back fails during the transition poll,
+    # so the commit never happens), then restart -> startup read-back finds
+    # the prepared rows already stored -> commit, no rewrite, no duplicates.
+    rec = _FakeRecorder(fail_read=True)
+    pub, _, store = _publisher(recorder=rec, options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    base = [round(0.1 * i, 4) for i in range(24)]
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 13, 20))
+    arr = base[1:] + [5.73]
+    rec.fail_write = False
+    _drive(pub, _p1(arr, arr), _utc(2026, 12, 22, 15, 20))
+    assert len(rec.rows[_sid(he.KIND_CH)]) == 2       # rows ARE in the Recorder
+    saved = store.saved                                # durable store still prepared
+    assert saved["kinds"][he.KIND_CH]["prepared"] is not None
+    rec.fail_read = False
+    pub2, _, _ = _publisher(recorder=rec, store=_FakeStore(data=saved), options={"estimated_hourly": True})
+    asyncio.run(pub2.async_setup())
+    st = pub2._state[he.KIND_CH]
+    assert st.blocked is None and st.prepared is None
+    assert st.cursor == _utc(2026, 12, 22, 15, 0) and float(st.sum) == 5.73
+    assert len(rec.rows[_sid(he.KIND_CH)]) == 2  # not duplicated
+
+
+def test_disagreement_between_store_and_recorder_blocks_publication():
+    rec = _FakeRecorder()
+    pub, _, store = _publisher(recorder=rec, options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    base = [round(0.1 * i, 4) for i in range(24)]
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 13, 20))
+    arr = base[1:] + [5.73]
+    _drive(pub, _p1(arr, arr), _utc(2026, 12, 22, 15, 20))
+    saved = store.saved
+    # recorder disagrees: it holds DIFFERENT rows beyond the committed cursor
+    sid = _sid(he.KIND_CH)
+    rec.rows[sid] = [
+        {"start": _utc(2026, 12, 22, 13, 0), "state": 9.99, "sum": 9.99},
+        {"start": _utc(2026, 12, 22, 14, 0), "state": 9.99, "sum": 19.98},
+    ]
+    saved["kinds"][he.KIND_CH]["prepared"] = None
+    pub2, _, _ = _publisher(recorder=rec, store=_FakeStore(data=saved), options={"estimated_hourly": True})
+    asyncio.run(pub2.async_setup())
+    st = pub2._state[he.KIND_CH]
+    assert st.blocked is not None
+    assert any("blocked" in w for w in pub2.last_warnings)
+    # further reports are refused for the blocked kind (fail closed)
+    n_ch_calls = len([c for c in rec.calls if c[0] == _sid(he.KIND_CH)])
+    n_ch_rows = len(rec.rows[_sid(he.KIND_CH)])
+    arr2 = arr[1:] + [1.0]
+    _drive(pub2, _p1(arr2, arr2), _utc(2026, 12, 22, 17, 20))
+    assert len([c for c in rec.calls if c[0] == _sid(he.KIND_CH)]) == n_ch_calls
+    assert len(rec.rows[_sid(he.KIND_CH)]) == n_ch_rows
+
+
+def test_publisher_unload_stops_processing():
+    pub, rec, store = _publisher(options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    asyncio.run(pub.async_unload())
+    saved_before = store.saved
+    base = [round(0.1 * i, 4) for i in range(24)]
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 13, 20))
+    assert rec.calls == [] and pub.last_warnings == []
+    assert store.saved == saved_before  # unloaded publisher persists nothing
+
+
+# -- integration with the existing client/coordinator path --------------------
+
+
+def test_fresh_metering_fetch_exposes_p1_and_publisher_runs_on_cadence():
+    """The publisher rides the existing metering cadence: exactly one report
+    per fresh consSequencesApi8 fetch, none on carried-over polls, and the
+    Legacy Lifetime Counter values are untouched by the publisher."""
+    import custom_components.elco_remocon.coordinator as coord_mod
+
+    class FakeHass:
+        async def async_add_executor_job(self, fn, *args):
+            return fn(*args)
+
+    rec = _FakeRecorder()
+    pub, _, store = _publisher(recorder=rec, options={"estimated_hourly": True})
+    client = make_client()
+    client._flat_api = True
+    calls = {"cons": 0}
+
+    def fake_request(method, path, **kwargs):
+        if "consSequencesApi8" in path:
+            calls["cons"] += 1
+            return load_fixture()["consumption"]
+        if "menuItems=" in path:
+            return []
+        if "dataItems" in path:
+            return {"items": []}
+        return _flat_response(flat_items_from_fixture())
+
+    coord = coord_mod.ElcoRemoconCoordinator.__new__(coord_mod.ElcoRemoconCoordinator)
+    coord.client = client
+    coord._poll_count = 0
+    coord._lifetime_store = _FakeStore()
+    coord._stored_lifetime = None
+    coord.hass = FakeHass()
+    coord.estimated_hourly_publisher = pub
+    asyncio.run(pub.async_setup())
+
+    with patch.object(client, "_request", side_effect=fake_request):
+        data = asyncio.run(coord._async_update_data())
+        assert data.energy_buckets_p1 is not None
+        assert set(data.energy_buckets_p1) == {1, 2}
+        # baseline only: no rows yet (first report establishes the baseline)
+        assert rec.calls == []
+        lt_with = data.energy_consumed_ch_lifetime_kwh
+        data2 = asyncio.run(coord._async_update_data())
+        assert data2.energy_buckets_p1 is None  # no fresh fetch -> no processing
+        assert calls["cons"] == 1
+    # lifetime reconstruction is untouched by the publisher path
+    assert lt_with == client.last_lifetime_energy[0]
+    assert data.energy_consumed_total_lifetime_kwh == client.last_lifetime_energy[2]

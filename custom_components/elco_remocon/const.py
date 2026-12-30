@@ -4,6 +4,10 @@ DOMAIN = "elco_remocon"
 CONF_GATEWAY_ID = "gateway_id"
 CONF_ZONE = "zone"
 CONF_SCAN_INTERVAL = "scan_interval"
+# Opt-in per config entry: publish Estimated Hourly Energy external
+# statistics (CH/DHW) from the EM20 2 h buckets. Default OFF.
+CONF_ESTIMATED_HOURLY = "estimated_hourly"
+DEFAULT_ESTIMATED_HOURLY = False
 
 DEFAULT_ZONE = "1"
 DEFAULT_SCAN_INTERVAL = 120

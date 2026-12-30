@@ -10,12 +10,15 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.data_entry_flow import FlowResult
+from homeassistant.helpers import config_validation as cv
 
 from .api import RemoconAuthError, RemoconClient, RemoconConnectionError, RemoconDataError
 from .const import (
+    CONF_ESTIMATED_HOURLY,
     CONF_GATEWAY_ID,
     CONF_SCAN_INTERVAL,
     CONF_ZONE,
+    DEFAULT_ESTIMATED_HOURLY,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_ZONE,
     DOMAIN,
@@ -107,16 +110,20 @@ class ElcoRemoconOptionsFlow(config_entries.OptionsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Manage the poll interval option."""
+        """Manage the poll interval and the estimated-hourly opt-in."""
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
 
         current = self.config_entry.options.get(
             CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
         )
+        current_hourly = self.config_entry.options.get(
+            CONF_ESTIMATED_HOURLY, DEFAULT_ESTIMATED_HOURLY
+        )
         schema = vol.Schema({
             vol.Optional(CONF_SCAN_INTERVAL, default=current): vol.All(
                 vol.Coerce(int), vol.Range(min=MIN_SCAN_INTERVAL, max=MAX_SCAN_INTERVAL)
             ),
+            vol.Optional(CONF_ESTIMATED_HOURLY, default=current_hourly): cv.boolean,
         })
         return self.async_show_form(step_id="init", data_schema=schema)

@@ -331,6 +331,11 @@ class RemoconData:
     energy_consumed_ch_lifetime_kwh: Optional[float] = None
     energy_consumed_dhw_lifetime_kwh: Optional[float] = None
     energy_consumed_total_lifetime_kwh: Optional[float] = None
+    # Raw EM20 p=1 2 h buckets of the latest FRESH consumption report, keyed
+    # by kind ({1: CH, 2: DHW} -> [24 kWh]); None when the metering fetch was
+    # skipped/failed this poll (values carried over, but no raw buckets).
+    # Consumed only by the opt-in estimated-hourly publisher.
+    energy_buckets_p1: Optional[dict[int, list[float]]] = None
     # Meta
     has_room_sensor: bool = False
     # Weekly time programs keyed by progId (flat-R2 gateways only)
@@ -833,6 +838,12 @@ class RemoconClient:
                     self._apply_consumption(
                         data, report, self._last_lifetime_energy, self._lifetime_rollover
                     )
+                    data.energy_buckets_p1 = {
+                        k: [float(v) for v in vals]
+                        for (k, p), vals in report.items()
+                        if p == CONSUMPTION_PERIOD_BUCKETS
+                        and k in (CONSUMPTION_KIND_CH, CONSUMPTION_KIND_DHW)
+                    }
                     self._last_energy = (
                         data.energy_consumed_ch_kwh,
                         data.energy_consumed_dhw_kwh,

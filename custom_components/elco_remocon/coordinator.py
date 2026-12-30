@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -66,6 +66,9 @@ class ElcoRemoconCoordinator(DataUpdateCoordinator[RemoconData]):
         self._poll_count = 0
         self._lifetime_store = make_lifetime_store(hass, config_entry.entry_id)
         self._stored_lifetime: dict[str, Any] | None = None
+        # Opt-in estimated-hourly statistics publisher; set by async_setup_entry
+        # only when the entry option is enabled (default off -> stays None).
+        self.estimated_hourly_publisher: Any = None
 
     async def async_load_persisted_lifetime(self) -> None:
         """Load the persisted lifetime state and seed the client clamp.
@@ -131,6 +134,16 @@ class ElcoRemoconCoordinator(DataUpdateCoordinator[RemoconData]):
                 await self.async_persist_lifetime()
             except Exception as err:  # noqa: BLE001 - storage must never fail the poll
                 _LOGGER.warning("Could not persist EM20 lifetime state: %s", err)
+            # Opt-in estimated hourly publication on the existing metering
+            # cadence (only when this poll fetched a fresh consumption report).
+            publisher = getattr(self, "estimated_hourly_publisher", None)
+            if publisher is not None and data.energy_buckets_p1 is not None:
+                try:
+                    await publisher.async_process_report(
+                        data.energy_buckets_p1, datetime.now(timezone.utc)
+                    )
+                except Exception as err:  # noqa: BLE001 - never fail the poll
+                    _LOGGER.warning("Estimated hourly publisher failed: %s", err)
             if self.client.is_flat_api:
                 self._poll_count += 1
                 if self._poll_count % self.SCHEDULE_POLL_EVERY == 1:

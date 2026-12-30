@@ -18,6 +18,11 @@ from .api import (
 )
 from .const import CONF_GATEWAY_ID, CONF_ZONE, DOMAIN
 from .coordinator import ElcoRemoconCoordinator, make_lifetime_store
+from .estimated_hourly_publisher import (
+    EstimatedHourlyPublisher,
+    estimated_hourly_enabled,
+    make_hourly_store,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -89,6 +94,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     load_persisted = getattr(coordinator, "async_load_persisted_lifetime", None)
     if load_persisted is not None:
         await load_persisted()
+    # Opt-in estimated-hourly statistics publisher (default off). Created
+    # before the first refresh so the very first fresh consumption report can
+    # become the durable zero-row baseline; it reuses the existing report
+    # cadence and adds no login or polling loop.
+    if estimated_hourly_enabled(entry):
+        publisher = EstimatedHourlyPublisher(hass, entry)
+        await publisher.async_setup()
+        coordinator.estimated_hourly_publisher = publisher
+        entry.async_on_unload(publisher.async_unload)
     await coordinator.async_config_entry_first_refresh()
 
     hass.data.setdefault(DOMAIN, {})
@@ -163,5 +177,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Remove the persisted lifetime state when the config entry is removed."""
+    """Remove the persisted per-entry state when the config entry is removed.
+
+    This removes the integration's own Stores only; Recorder statistics are
+    never deleted or rewritten.
+    """
     await make_lifetime_store(hass, entry.entry_id).async_remove()
+    await make_hourly_store(hass, entry.entry_id).async_remove()
