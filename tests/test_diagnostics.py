@@ -1856,8 +1856,29 @@ def _sid(kind):
     return he.statistic_id("GW123", kind)
 
 
+def _p3_last_for(vals, poll):
+    """Independent day total consistent with the p1 window: sum of the buckets
+    whose ends fall into yesterday's local day (what p3[-1] carries live)."""
+    e0 = he.local_even_hour_at_or_before(poll.astimezone(timezone.utc), BERLIN)
+    ends = he.bucket_ends(len(vals), e0)
+    yday = poll.astimezone(BERLIN).date() - timedelta(days=1)
+    ystart = datetime(yday.year, yday.month, yday.day, tzinfo=BERLIN).astimezone(timezone.utc)
+    return sum(v for v, e in zip(vals, ends) if ystart < e <= ystart + timedelta(days=1))
+
+
+def _with_p3(report, poll):
+    """The real gateway always carries p3 day lists; inject a consistent one
+    for both kinds when the test did not provide it explicitly."""
+    for kind in he.KINDS:
+        k1 = (he.API_KIND[kind], CONSUMPTION_PERIOD_BUCKETS)
+        k3 = (he.API_KIND[kind], CONSUMPTION_PERIOD_MONTH_DAYS)
+        if k1 in report and k3 not in report:
+            report[k3] = [1.0] * 10 + [_p3_last_for(report[k1], poll)]
+    return report
+
+
 def _drive(pub, report, poll):
-    asyncio.run(pub.async_process_report(report, poll))
+    asyncio.run(pub.async_process_report(_with_p3(report, poll), poll))
 
 
 def _zeros():
@@ -1893,8 +1914,9 @@ def test_baseline_within_margin_waits_for_confirmation():
     assert res.rows == []
     assert st.anchor is None and not st.anchor_confirmed
     assert res.warning and "anchor confirmation" in res.warning
-    # 13:20 UTC: margin passed, unchanged array -> anchor confirmed, baseline
-    res2 = he.compute_update(st, _zeros(), _utc(2026, 12, 22, 13, 20), BERLIN)
+    # 13:20 UTC: margin passed, unchanged array + consistent independent day
+    # total -> anchor confirmed, baseline
+    res2 = he.compute_update(st, _zeros(), _utc(2026, 12, 22, 13, 20), BERLIN, p3_last=0.0)
     assert res2.rows == []
     assert st.anchor == _utc(2026, 12, 22, 13, 0)
     assert st.anchor_confirmed
@@ -2206,7 +2228,7 @@ def test_60_day_simulation_crossing_year_conserves_every_bucket():
         e0 = he.local_even_hour_at_or_before(t, BERLIN)
         ends = he.bucket_ends(he.P1_BUCKET_COUNT, e0)
         report = _p1([bucket_value(e) for e in ends], [bucket_value(e) + 0.05 for e in ends])
-        loop.run_until_complete(pub.async_process_report(report, t))
+        loop.run_until_complete(pub.async_process_report(_with_p3(report, t), t))
         t = t + timedelta(minutes=30)
     loop.close()
 
@@ -2255,7 +2277,7 @@ def _drive_dst_window(start_utc, hours=20):
         e0 = he.local_even_hour_at_or_before(t, BERLIN)
         ends = he.bucket_ends(he.P1_BUCKET_COUNT, e0)
         vals = [round(0.5 + (int(e.timestamp() // 7200) % 5) * 0.3, 4) for e in ends]
-        loop.run_until_complete(pub.async_process_report(_p1(vals, vals), t))
+        loop.run_until_complete(pub.async_process_report(_with_p3(_p1(vals, vals), t), t))
         t = t + timedelta(minutes=30)
     loop.close()
     return pub, rec
@@ -2478,6 +2500,29 @@ def test_placement_cross_check_against_independent_day_total():
     assert not st.anchor_confirmed and st.anchor is None
     assert any("cross-check" in w for w in pub2.last_warnings)
     assert rec2.calls == []
+
+
+def test_missing_p3_day_list_fails_closed_on_anchor_confirmation():
+    """Without the independent p3 day total, placement cannot be established
+    unambiguously: the anchor must NOT be confirmed (spec: emit no rows, log a
+    diagnostic) and the baseline must recover once p3 is present."""
+    pub, rec, store = _publisher(options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    base = [round(0.1 * i, 4) for i in range(24)]
+    poll = _utc(2026, 12, 22, 13, 20)
+    report_no_p3 = {
+        (he.API_KIND[he.KIND_CH], CONSUMPTION_PERIOD_BUCKETS): list(base),
+        (he.API_KIND[he.KIND_DHW], CONSUMPTION_PERIOD_BUCKETS): list(base),
+    }
+    asyncio.run(pub.async_process_report(report_no_p3, poll))
+    st = pub._state[he.KIND_CH]
+    assert st.anchor is None and not st.anchor_confirmed
+    assert any("no p3 day list" in w for w in pub.last_warnings)
+    assert rec.calls == []
+    # recovers on the next poll once the report carries p3 again
+    _drive(pub, _p1(base, base), poll)
+    assert pub._state[he.KIND_CH].anchor_confirmed
+    assert rec.calls == []
 
 
 def test_transient_readback_failure_does_not_permanently_block():

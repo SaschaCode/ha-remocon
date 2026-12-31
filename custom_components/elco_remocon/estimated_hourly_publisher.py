@@ -103,20 +103,27 @@ def make_default_writer(hass: HomeAssistant) -> Callable[..., None]:
     return write
 
 
+async def _drain_recorder(hass: HomeAssistant, timeout: float = 15) -> None:
+    """Bounded Recorder queue drain so a just-issued write is visible in the
+    read-back. During bootstrap the Recorder may not be running yet and its
+    queue wait would otherwise block entry setup forever (live setup_error
+    2026-12-31), so the wait is bounded and cancellation is treated as
+    "unknown" by the callers."""
+    from homeassistant.components.recorder import get_instance
+
+    await asyncio.wait_for(get_instance(hass).async_block_till_done(), timeout=timeout)
+
+
 def make_default_reader(hass: HomeAssistant) -> Callable[[str, int], Awaitable[list[dict[str, Any]]]]:
     """Thin adapter over the real Recorder read-back (``get_last_statistics``).
 
     Waits for the recorder queue to drain first, so a just-issued write is
     visible in the read-back. Pinned by tests/test_recorder_contract.py.
     """
-    from homeassistant.components.recorder import get_instance
     from homeassistant.components.recorder.statistics import get_last_statistics
 
     async def read(statistic_id: str, n: int) -> list[dict[str, Any]]:
-        # drain the recorder queue first so a just-issued write is visible;
-        # bounded: during bootstrap the Recorder may not be running yet and
-        # its queue wait would otherwise block entry setup forever
-        await asyncio.wait_for(get_instance(hass).async_block_till_done(), timeout=15)
+        await _drain_recorder(hass)
         result = await hass.async_add_executor_job(
             get_last_statistics, hass, n, statistic_id, True, {"state", "sum"}
         )
@@ -146,11 +153,10 @@ def make_default_metadata_reader(hass: HomeAssistant) -> Callable[[str], Awaitab
     """
     import functools
 
-    from homeassistant.components.recorder import get_instance
     from homeassistant.components.recorder.statistics import get_metadata
 
     async def read_metadata(statistic_id: str) -> Optional[dict[str, Any]]:
-        await asyncio.wait_for(get_instance(hass).async_block_till_done(), timeout=15)
+        await _drain_recorder(hass)
         try:
             meta = await hass.async_add_executor_job(
                 functools.partial(get_metadata, hass, statistic_ids={statistic_id})

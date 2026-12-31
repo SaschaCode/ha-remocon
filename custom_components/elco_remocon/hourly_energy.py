@@ -340,13 +340,21 @@ def compute_update(
 
     if state.snapshot is None or state.anchor is None or not state.anchor_confirmed:
         # Baseline: store the raw snapshot; establish a zero-based anchor only
-        # once the boundary is margin-confirmed AND (when the report carries a
-        # p3 day list) the placement is confirmed against the independent
-        # day total. Zero rows are emitted: the new series starts at sum=0
-        # with the first bucket accepted AFTER the baseline (no backfill).
+        # once the boundary is margin-confirmed AND the placement is confirmed
+        # against the independent day total (p3 last completed local day). If
+        # the report carries no p3 day list, placement cannot be established
+        # unambiguously -> no anchor, diagnostic warning. Zero rows are
+        # emitted: the new series starts at sum=0 with the first bucket
+        # accepted AFTER the baseline (no backfill).
         state.snapshot = clean
         if poll >= e0 + ANCHOR_MARGIN:
-            if p3_last is not None and not _placement_cross_check(clean, e0, poll, tz, p3_last):
+            if p3_last is None:
+                return UpdateResult(
+                    warning="no p3 day list; independent placement cross-check "
+                            "unavailable; anchor not confirmed",
+                    changed=True,
+                )
+            if not _placement_cross_check(clean, e0, poll, tz, p3_last):
                 return UpdateResult(
                     warning="placement cross-check failed against independent day total; "
                             "anchor not confirmed",
