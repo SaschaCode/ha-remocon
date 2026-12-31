@@ -1,0 +1,8 @@
+# Normalize line endings in the repo (LF); the working tree keeps its style.
+# scripts/check_eol.py (pre-commit) fails when a commit would CHANGE a file's
+# ending style vs the index (2026-12-31 retro: a CRLF->LF rewrite slipped
+# into a commit as a 2600-line phantom diff).
+* text=auto
+*.png binary
+*.jpg binary
+*.db binary

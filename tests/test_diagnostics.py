@@ -2601,3 +2601,68 @@ def test_startup_read_cancelled_by_bootstrap_timeout_defers_not_blocks():
     _drive(pub, _p1(base, base), _utc(2026, 12, 22, 13, 20))
     assert pub._state[he.KIND_CH].anchor_confirmed
     assert pub._state[he.KIND_CH].blocked is None
+
+
+def test_block_raises_issue_once_and_unload_clears():
+    """A fail-closed block surfaces via the on_block callback (wired to a HA
+    repairs issue in __init__) exactly once per kind; unload clears it."""
+    events = []
+    rec = _FakeRecorder()
+    pub, _, store = _publisher(recorder=rec, options={"estimated_hourly": True})
+    pub._on_block = lambda kind, reason: events.append(("block", kind, reason))
+    pub._on_clear = lambda kind: events.append(("clear", kind))
+    asyncio.run(pub.async_setup())
+    base = [round(0.1 * i, 4) for i in range(24)]
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 13, 20))
+    arr = base[1:] + [5.73]
+    _drive(pub, _p1(arr, arr), _utc(2026, 12, 22, 15, 20))
+    saved = store.saved
+    # recorder disagrees with the durable store -> block on next setup
+    rec.rows[_sid(he.KIND_CH)] = [
+        {"start": _utc(2026, 12, 22, 13, 0), "state": 9.99, "sum": 9.99},
+        {"start": _utc(2026, 12, 22, 14, 0), "state": 9.99, "sum": 19.98},
+    ]
+    saved["kinds"][he.KIND_CH]["prepared"] = None
+    pub2, _, _ = _publisher(
+        recorder=rec, store=_FakeStore(data=saved), options={"estimated_hourly": True}
+    )
+    pub2._on_block = pub._on_block
+    pub2._on_clear = pub._on_clear
+    asyncio.run(pub2.async_setup())
+    assert pub2._state[he.KIND_CH].blocked is not None
+    blocks = [e for e in events if e[0] == "block"]
+    assert len(blocks) == 1 and blocks[0][1] == he.KIND_CH
+    assert blocks[0][2] == pub2._state[he.KIND_CH].blocked
+    # further polls keep it fail-closed and do not re-raise the issue
+    _drive(pub2, _p1(arr, arr), _utc(2026, 12, 22, 17, 20))
+    assert len([e for e in events if e[0] == "block"]) == 1
+    asyncio.run(pub2.async_unload())
+    assert ("clear", he.KIND_CH) in events
+
+
+def test_config_entry_diagnostics_expose_redacted_publisher_state():
+    """Diagnostics (Settings > device > download diagnostics) carry the publisher
+    state and redacted warnings without needing a raised log level."""
+    from custom_components.elco_remocon import diagnostics as diag
+    from custom_components.elco_remocon.const import DOMAIN
+
+    pub, rec, store = _publisher(options={"estimated_hourly": True})
+    asyncio.run(pub.async_setup())
+    base = [round(0.1 * i, 4) for i in range(24)]
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 13, 20))
+    entry = _entry_opts({"estimated_hourly": True})
+    entry.data = {"email": "u@example.com", "password": "secret", "gateway_id": "GW123"}
+    hass = SimpleNamespace(
+        data={DOMAIN: {entry.entry_id: SimpleNamespace(estimated_hourly_publisher=pub)}}
+    )
+    out = asyncio.run(diag.async_get_config_entry_diagnostics(hass, entry))
+    assert out["entry"]["email"] == "REDACTED"
+    assert out["entry"]["password"] == "REDACTED"
+    assert out["entry"]["gateway_id"] == "GW123"
+    assert out["options"] == {"estimated_hourly": True}
+    hourly = out["estimated_hourly"]
+    assert hourly["kinds"][he.KIND_CH]["anchor_confirmed"] is True
+    assert isinstance(hourly["last_warnings"], list)
+    # no bucket values or statistic ids leak into diagnostics
+    blob = json.dumps(hourly)
+    assert "0.1" not in blob and _sid(he.KIND_CH) not in blob

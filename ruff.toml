@@ -1,0 +1,8 @@
+# Lint config used by the pre-commit hook (wired 2026-12-31 retro).
+# Pyflakes (F) only: the repo predates full ruff compliance, so the hook gates
+# on real errors (undefined names, unused imports/vars, redefinitions) without
+# forcing a repo-wide reformat. Re-exports in __init__.py and legacy test
+# helper redefinitions are intentional.
+[lint]
+select = ["F"]
+per-file-ignores = { "custom_components/*/*" = ["F401"], "custom_components/elco_remocon/api.py" = ["F811", "F841"], "tests/*" = ["F401", "F811", "F841"], "remocon.py" = ["F401", "F841"] }

@@ -86,6 +86,31 @@ def _resolve_coordinator(hass: HomeAssistant, gateway_id: str | None) -> ElcoRem
     )
 
 
+def _make_issue_reporter(hass: HomeAssistant, entry: ConfigEntry):
+    """Repairs-issue callbacks surfacing fail-closed publisher blocks in the UI
+    (Settings > Repairs), the standard HA mechanism for integration problems."""
+    from homeassistant.helpers import issue_registry as ir
+
+    def on_block(kind: str, reason: str) -> None:
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            f"estimated_hourly_blocked_{entry.entry_id}_{kind}",
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_domain=DOMAIN,
+            translation_key="estimated_hourly_blocked",
+            translation_placeholders={"kind": kind, "reason": reason},
+        )
+
+    def on_clear(kind: str) -> None:
+        ir.async_delete_issue(
+            hass, DOMAIN, f"estimated_hourly_blocked_{entry.entry_id}_{kind}"
+        )
+
+    return on_block, on_clear
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Elco Remocon-Net from a config entry."""
     coordinator = ElcoRemoconCoordinator(hass, entry)
@@ -99,7 +124,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # become the durable zero-row baseline; it reuses the existing report
     # cadence and adds no login or polling loop.
     if estimated_hourly_enabled(entry):
-        publisher = EstimatedHourlyPublisher(hass, entry)
+        on_block, on_clear = _make_issue_reporter(hass, entry)
+        publisher = EstimatedHourlyPublisher(
+            hass, entry, on_block=on_block, on_clear=on_clear
+        )
         await publisher.async_setup()
         coordinator.estimated_hourly_publisher = publisher
         entry.async_on_unload(publisher.async_unload)

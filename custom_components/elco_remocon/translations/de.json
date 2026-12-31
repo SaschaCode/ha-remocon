@@ -437,5 +437,11 @@
         }
       }
     }
+  },
+  "issues": {
+    "estimated_hourly_blocked": {
+      "title": "Geschätzte Stundenenergie nicht mehr veröffentlicht ({kind})",
+      "description": "Die EM20-Serie geschätzte Stundenenergie für {kind} wurde sicherheitshalber gestoppt: {reason}. Bestehende Statistiken bleiben unverändert. Integrationseintrag neu laden, um die Wiederherstellung erneut auszuführen; bei erneuter Sperre das Verbrauchsreport des Gateways prüfen."
+    }
   }
 }

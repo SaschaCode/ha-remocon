@@ -383,6 +383,13 @@ class RemoconClient:
         # [...], "p4": [...], "base": kWh offset}}; seeded from the persisted
         # store on HA restart. "p3_days" holds the COMPLETED-day tail p3[:-1]
         # (p3[-1] is frozen intraday and finalized only at day rollover).
+        # Wording note (probe-verified 2026-12-30/31, see the "Reconciled
+        # placement model" in elco_home_assist/AGENTS.md): during local day D
+        # the last p3 entry holds day D-1's COMPLETED total — the 12 p1
+        # buckets ending in local day D-1 sum to p3[-1] exactly — and a new
+        # entry is appended at local midnight. "Frozen intraday" means that
+        # last entry does not change during the day; it is not the current
+        # day's partial (that lives only in the p1 tail).
         self._lifetime_rollover: dict[str, dict[str, Any]] = {}
         if persisted_lifetime is not None:
             self.set_persisted_lifetime(persisted_lifetime)

@@ -1,0 +1,27 @@
+# Guardrails wired 2026-12-31 (retro): the repo previously had no pre-commit
+# hook and no CI, and a CRLF->LF rewrite slipped into a commit as a 2600-line
+# phantom diff. Hooks are local/system so they work without network:
+#   ruff pyflakes (F) - catches undefined names, unused imports, redefinitions
+#   no-crlf           - enforces the LF normalization from .gitattributes
+#   pytest            - the full offline suite (stub HA when real HA is absent)
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-f
+        name: ruff pyflakes (F)
+        entry: ruff check --no-cache
+        language: system
+        files: \.py$
+        pass_filenames: true
+      - id: no-crlf
+        name: no CRLF line endings
+        entry: python scripts/check_eol.py
+        language: system
+        files: \.(py|json|ya?ml|md|toml|gitattributes)$
+        pass_filenames: true
+      - id: pytest
+        name: pytest (offline suite)
+        entry: python -m pytest tests -q
+        language: system
+        pass_filenames: false
+        always_run: true

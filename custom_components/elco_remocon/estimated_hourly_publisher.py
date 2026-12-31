@@ -198,10 +198,17 @@ class EstimatedHourlyPublisher:
         meta_reader: Optional[Callable[[str], Awaitable[Optional[dict[str, Any]]]]] = None,
         store: Any = None,
         tz: Optional[ZoneInfo] = None,
+        on_block: Optional[Callable[[str, str], None]] = None,
+        on_clear: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.hass = hass
         self.entry = entry
         self.gateway_id = entry.data[CONF_GATEWAY_ID]
+        # Repairs-issue callbacks (wired in __init__.py): on_block(kind, reason)
+        # surfaces a fail-closed stop in the HA UI; on_clear(kind) removes it.
+        self._on_block = on_block
+        self._on_clear = on_clear
+        self._blocked_reported: set[str] = set()
         self._store = store if store is not None else make_hourly_store(hass, entry.entry_id)
         self._tz = tz if tz is not None else _default_tz(hass)
         self._writer = writer if writer is not None else (
@@ -238,11 +245,23 @@ class EstimatedHourlyPublisher:
                 self._warn(kind, "startup read-back failed; reconciliation deferred")
             if state.blocked:
                 self._warn(kind, f"startup reconciliation blocked: {state.blocked}")
+                self._report_block(kind, state.blocked)
         await self._save()
 
     async def async_unload(self) -> None:
         """Stop processing; durable state stays on disk for the next load."""
         self._unloaded = True
+        self._clear_blocks()
+
+    def diagnostics_redacted(self) -> dict[str, Any]:
+        """Redacted publisher state for config-entry diagnostics (kind + reason
+        only, never bucket values or IDs)."""
+        out = he.states_to_dict(self._state)
+        # never export the raw p1 snapshot (bucket values), only the cursor state
+        for kind_state in out["kinds"].values():
+            kind_state.pop("snapshot", None)
+        out["last_warnings"] = list(self.last_warnings)
+        return out
 
     # -- processing --------------------------------------------------------
 
@@ -279,6 +298,7 @@ class EstimatedHourlyPublisher:
             result = he.compute_update(state, values, poll, self._tz, p3_last=p3_last)
             if result.blocked:
                 self._warn(kind, f"publication stopped: {result.blocked}")
+                self._report_block(kind, result.blocked)
             elif result.warning:
                 self._warn(kind, result.warning)
             if result.changed:
@@ -319,6 +339,7 @@ class EstimatedHourlyPublisher:
             return True
         if action == "blocked":
             self._warn(kind, f"recovery blocked: {state.blocked}")
+            self._report_block(kind, state.blocked)
             return True
         if action == "committed":
             return True
@@ -330,6 +351,26 @@ class EstimatedHourlyPublisher:
         msg = f"EM20 estimated hourly {kind}: {reason}"
         self.last_warnings.append(msg)
         _LOGGER.warning("%s", msg)
+
+    def _report_block(self, kind: str, reason: str) -> None:
+        """Surface a fail-closed stop once per kind via the repairs callback."""
+        if kind in self._blocked_reported:
+            return
+        self._blocked_reported.add(kind)
+        if self._on_block is not None:
+            try:
+                self._on_block(kind, reason)
+            except Exception as err:  # noqa: BLE001 - reporting must never fail the poll
+                _LOGGER.warning("EM20 estimated hourly: issue reporting failed: %s", err)
+
+    def _clear_blocks(self) -> None:
+        if self._on_clear is not None:
+            for kind in self._blocked_reported:
+                try:
+                    self._on_clear(kind)
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning("EM20 estimated hourly: issue clearing failed: %s", err)
+        self._blocked_reported.clear()
 
     async def _save(self) -> None:
         try:

@@ -122,6 +122,16 @@ if not _HA_REAL:
     helpers = _module("homeassistant.helpers")
     helpers.__path__ = []
     helpers.config_validation = helpers_config_validation
+    helpers_redact = _module("homeassistant.helpers.redact")
+
+    def _async_redact_data(data, to_redact):
+        return {
+            key: ("REDACTED" if key in to_redact else value)
+            for key, value in data.items()
+        }
+
+    helpers_redact.async_redact_data = _async_redact_data
+    helpers.redact = helpers_redact
     update_coordinator = _module("homeassistant.helpers.update_coordinator")
     update_coordinator.DataUpdateCoordinator = type(
         "DataUpdateCoordinator",
