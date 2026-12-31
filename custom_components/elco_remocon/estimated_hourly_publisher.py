@@ -27,6 +27,7 @@ tests/test_recorder_contract.py against a real Recorder).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
@@ -112,8 +113,10 @@ def make_default_reader(hass: HomeAssistant) -> Callable[[str, int], Awaitable[l
     from homeassistant.components.recorder.statistics import get_last_statistics
 
     async def read(statistic_id: str, n: int) -> list[dict[str, Any]]:
-        # drain the recorder queue first so a just-issued write is visible
-        await get_instance(hass).async_block_till_done()
+        # drain the recorder queue first so a just-issued write is visible;
+        # bounded: during bootstrap the Recorder may not be running yet and
+        # its queue wait would otherwise block entry setup forever
+        await asyncio.wait_for(get_instance(hass).async_block_till_done(), timeout=15)
         result = await hass.async_add_executor_job(
             get_last_statistics, hass, n, statistic_id, True, {"state", "sum"}
         )
@@ -147,7 +150,7 @@ def make_default_metadata_reader(hass: HomeAssistant) -> Callable[[str], Awaitab
     from homeassistant.components.recorder.statistics import get_metadata
 
     async def read_metadata(statistic_id: str) -> Optional[dict[str, Any]]:
-        await get_instance(hass).async_block_till_done()
+        await asyncio.wait_for(get_instance(hass).async_block_till_done(), timeout=15)
         try:
             meta = await hass.async_add_executor_job(
                 functools.partial(get_metadata, hass, statistic_ids={statistic_id})
@@ -335,6 +338,10 @@ class EstimatedHourlyPublisher:
             return []
         try:
             return await self._reader(sid, n)
+        except asyncio.CancelledError:
+            # e.g. bootstrap-stage timeout cancelling the setup task while the
+            # Recorder is not running yet: defer reconciliation, never block
+            return None
         except Exception as err:  # noqa: BLE001 - failure is "unknown", not empty
             _LOGGER.warning("EM20 estimated hourly read-back failed: %s", err)
             return None
@@ -344,6 +351,8 @@ class EstimatedHourlyPublisher:
             return None
         try:
             return await self._meta_reader(sid)
+        except asyncio.CancelledError:
+            return None
         except Exception as err:  # noqa: BLE001 - failure is "unknown", not absent
             _LOGGER.warning("EM20 estimated hourly metadata read failed: %s", err)
             return None

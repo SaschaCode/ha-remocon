@@ -2529,3 +2529,30 @@ def test_startup_metadata_source_mismatch_blocks():
     asyncio.run(pub2.async_setup())
     assert pub2._state[he.KIND_CH].blocked is not None
     assert any("blocked" in w for w in pub2.last_warnings)
+
+
+def test_startup_read_cancelled_by_bootstrap_timeout_defers_not_blocks():
+    """Live regression 2026-12-31: during HA bootstrap the Recorder is not
+    running yet and its queue wait gets cancelled by the bootstrap-stage
+    timeout (asyncio.CancelledError). The publisher must treat that as
+    'unknown' (defer reconciliation), never as a disagreement or a setup
+    failure."""
+    import asyncio as _asyncio
+
+    class CancelledReader:
+        async def __call__(self, sid, n):
+            raise _asyncio.CancelledError("Global task timeout: Bootstrap stage 2 timeout")
+
+    rec = _FakeRecorder()
+    pub = EstimatedHourlyPublisher(
+        None, _entry_opts({"estimated_hourly": True}),
+        writer=rec.write, reader=CancelledReader(), store=_FakeStore(), tz=BERLIN,
+    )
+    asyncio.run(pub.async_setup())  # must NOT raise
+    assert pub._state[he.KIND_CH].blocked is None
+    assert any("read-back failed" in w for w in pub.last_warnings)
+    # and the series starts normally on the first poll afterwards
+    base = [round(0.1 * i, 4) for i in range(24)]
+    _drive(pub, _p1(base, base), _utc(2026, 12, 22, 13, 20))
+    assert pub._state[he.KIND_CH].anchor_confirmed
+    assert pub._state[he.KIND_CH].blocked is None
