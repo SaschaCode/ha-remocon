@@ -254,12 +254,13 @@ class EstimatedHourlyPublisher:
         self._clear_blocks()
 
     def diagnostics_redacted(self) -> dict[str, Any]:
-        """Redacted publisher state for config-entry diagnostics (kind + reason
-        only, never bucket values or IDs)."""
+        """Publisher state for config-entry diagnostics: cursor/bookkeeping
+        only — never bucket values, the raw p1 snapshot, or statistic ids."""
         out = he.states_to_dict(self._state)
-        # never export the raw p1 snapshot (bucket values), only the cursor state
         for kind_state in out["kinds"].values():
             kind_state.pop("snapshot", None)
+            if kind_state.get("prepared") is not None:
+                kind_state["prepared"] = {"pending": True}
         out["last_warnings"] = list(self.last_warnings)
         return out
 
@@ -350,7 +351,15 @@ class EstimatedHourlyPublisher:
     def _warn(self, kind: str, reason: str) -> None:
         msg = f"EM20 estimated hourly {kind}: {reason}"
         self.last_warnings.append(msg)
+        del self.last_warnings[:-50]  # bounded: also exported via diagnostics
         _LOGGER.warning("%s", msg)
+
+    def _safe_notify(self, callback: Callable[..., None], *args: Any) -> None:
+        """Reporting must never fail the poll."""
+        try:
+            callback(*args)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("EM20 estimated hourly: issue reporting failed: %s", err)
 
     def _report_block(self, kind: str, reason: str) -> None:
         """Surface a fail-closed stop once per kind via the repairs callback."""
@@ -358,18 +367,12 @@ class EstimatedHourlyPublisher:
             return
         self._blocked_reported.add(kind)
         if self._on_block is not None:
-            try:
-                self._on_block(kind, reason)
-            except Exception as err:  # noqa: BLE001 - reporting must never fail the poll
-                _LOGGER.warning("EM20 estimated hourly: issue reporting failed: %s", err)
+            self._safe_notify(self._on_block, kind, reason)
 
     def _clear_blocks(self) -> None:
         if self._on_clear is not None:
             for kind in self._blocked_reported:
-                try:
-                    self._on_clear(kind)
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.warning("EM20 estimated hourly: issue clearing failed: %s", err)
+                self._safe_notify(self._on_clear, kind)
         self._blocked_reported.clear()
 
     async def _save(self) -> None:

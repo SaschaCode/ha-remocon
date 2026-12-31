@@ -2,4 +2,6 @@ config.json
 venv/
 __pycache__/
 FORUM_POST.md
-AGENTS.md.ruff_cache/
+AGENTS.md
+.ruff_cache/
+.pytest_cache/
